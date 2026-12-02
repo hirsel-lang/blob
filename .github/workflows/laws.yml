@@ -14,6 +14,9 @@ concurrency:
 
 env:
   HIRSEL_JOBS: "2"
+  HIRSEL_VERSION: v0.4.2-pre
+  HIRSEL_TARGET_ARCHIVE: hirsel-v0.4.2-pre-x86_64-unknown-linux-gnu.tar.gz
+  HIRSEL_TARGET_ARCHIVE_SHA256: 13c8f8901449d49c1cb628b9911444247d2eb418ab15bc5c08c4446557246272
 
 jobs:
   laws:
@@ -22,39 +25,32 @@ jobs:
     defaults:
       run:
         shell: bash
-        working-directory: library
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          path: library
           persist-credentials: false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: hirsel-lang/hirsel
-          ref: 1189b64cb76f64ba3393474f48318a3bebfe531b
-          path: hirsel-source
-          persist-credentials: false
-      - name: Build the pinned Hirsel toolchain
-        working-directory: hirsel-source
+      - name: Install the pinned Hirsel toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap lld python3-venv zstd
-          rustup toolchain install --no-self-update
-          cargo fetch --locked
-          python3 tools/buck2/prepare.py --local
-          prefix=$(.buck2/bin/buck2 build -j2 --show-full-simple-output //:hirsel-toolchain)
+          archive="$RUNNER_TEMP/$HIRSEL_TARGET_ARCHIVE"
+          prefix="$RUNNER_TEMP/hirsel"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/hirsel-lang/hirsel/releases/download/$HIRSEL_VERSION/$HIRSEL_TARGET_ARCHIVE" \
+            -o "$archive"
+          printf '%s  %s\n' "$HIRSEL_TARGET_ARCHIVE_SHA256" "$archive" | sha256sum --check --strict -
+          mkdir "$prefix"
+          tar -xzf "$archive" -C "$prefix"
           test -x "$prefix/hirsel"
-          echo "$prefix" >> "$GITHUB_PATH"
+          printf '%s\n' "$prefix" >> "$GITHUB_PATH"
       - name: Fetch pinned dependencies
         run: hirsel fetch . --locked
       - name: Check, audit, pack, and test Blob
         run: |
-          hirsel fmt --check ./*.hirsel hirsel.hcfg
+          hirsel fmt --check .
           hirsel check . --frozen
           hirsel audit . --frozen
           hirsel pack . --frozen -o "$RUNNER_TEMP/blob.hpkg"
           for backend in cranelift llvm; do
-            hirsel test . --locked --backend "$backend" --rerun --test-timeout 300 |
+            hirsel test . --locked --backend "$backend" --rerun --test-timeout 300 -j 2 |
               tee "$RUNNER_TEMP/laws.log"
             grep -Eq '^test result: [1-9][0-9]* passed, 0 failed, 0 timed out, 0 cached, 0 not run' "$RUNNER_TEMP/laws.log"
           done
