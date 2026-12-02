@@ -9,12 +9,6 @@ pkg_v1.Package(
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
         ("runner", Toolchain(package: "runner", major: 1, authority: [])),
-        ("auth", Published(package: "hirsel.ai/auth", major: 1,
-            root: "sha256:97ca4db16f2918b66bd20e9e6b70254f3e10514988a107aa05310ce6f9bba80c",
-            locator: Git(url: "https://github.com/hirsel-lang/durable",
-            rev: "81feb4393cbae6a663fb4d3d5568bc2c24f85932", reference: None, dir: Some("auth")),
-            authority: [Dir, Net, Clock, Random, Telemetry, Stderr, Process, Tasks, Args, Secret,
-            Cred])),
     ],
     tests: Some(Tests(
         sources: [("http-law.hirsel", "laws")],

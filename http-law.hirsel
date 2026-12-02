@@ -12,48 +12,50 @@ const WIDTH: u64 = 512
 
 const BODY_MAX: u64 = 49152
 
-type Tables: shareable + send {
-    blobs: store.Blobs[String],
-    sessions: auth.Tables,
-}
+// The HTTP fixture accepts one credential. It expires on both Store writes and
+// streamed reads so the route laws can drive expiry through the real HTTP entry.
+const TEST_COOKIE: String = "blob-test-writer"
 
-fn declarations(mut schema: store.Declare) -> Result[Tables, store.Error] {
-    let blobs = store.declare_blobs(mut schema, "blobs", std.codec.key_string(), store.BlobLimits(
-        chunk: 512, max: BODY_MAX))?
-    let sessions = auth.declare(mut schema)?
-    Ok(Tables(blobs: take blobs, sessions: take sessions))
+fn declarations(mut schema: store.Declare) -> Result[store.Blobs[String], store.Error] {
+    store.declare_blobs(mut schema, "blobs", std.codec.key_string(), store.BlobLimits(chunk: 512,
+        max: BODY_MAX))
 }
 
 type WriteError: codec + send = Forbidden | StoreFailure
 
 type WriteInput: send {
-    tables: Tables,
+    blobs: store.Blobs[String],
     cookie: String,
+    expires_at_ms: u64,
     operation: http.Write[String],
 }
 
+fn authorize_write(tx: store.Tx, input: WriteInput) -> Result[(), WriteError] {
+    if input.cookie != TEST_COOKIE || (store.is_due(tx, input.expires_at_ms) ?=> |_| StoreFailure) {
+        return Error(Forbidden)
+    }
+    Ok(())
+}
+
 fn write_blob(mut tx: store.Tx, input: WriteInput) -> Result[http.Receipt, WriteError] {
-    let protected = match input.operation {
-        Begin => true,
-        Attach(_, _) => true,
-        _ => false,
-    }
-    if protected {
-        return Ok(auth.with_session(mut tx, input.tables.sessions, input.cookie, scoped fn(
-            mut draft: store.Tx, proof: auth.Proof) -> Result[http.Receipt, auth.Error] {
-            if auth.subject(proof) != b"writer" {
-                return Error(Rejected)
+    match input.operation {
+        Begin => authorize_write(tx, input)?,
+        Attach(_, key) => {
+            authorize_write(tx, input)?
+            if key == "refused" {
+                return Error(Forbidden)
             }
-            if let Attach(_, key) = input.operation {
-                if key == "refused" {
-                    return Error(Rejected)
-                }
-            }
-            Ok(http.apply(mut draft, input.tables.blobs, clone(
-                input.operation)) ?=> |_| Unavailable)
-        }) ?=> |_| Forbidden)
+        },
+        _ => (),
     }
-    Ok(http.apply(mut tx, input.tables.blobs, clone(input.operation)) ?=> |_| StoreFailure)
+    Ok(http.apply(mut tx, input.blobs, clone(input.operation)) ?=> |_| StoreFailure)
+}
+
+fn probe_session(take job: (Clock, u64, Receiver[std.stream_watch.Probe])) waits {
+    let (clock, expires_at_ms, take probes) = take job
+    while let Ok(std.stream_watch.Probe(reply: take answer, ..)) = channel.receive(probes) {
+        let _ = channel.send(answer, host.wall_ms(clock) < expires_at_ms)
+    }
 }
 
 type Opened: send {
@@ -78,7 +80,7 @@ type Writer: send {
     random: Random,
     tasks: Tasks,
     commands: Receiver[Command],
-    ready: Sender[(store.Blobs[String], String)],
+    ready: Sender[store.Blobs[String]],
     aborted: Sender[bool],
     appended: Sender[()],
 }
@@ -88,23 +90,13 @@ fn run_writer(take job: Writer) waits {
         aborted: take aborts, appended: take progress) = take job
     let mut db = result.unwrap(store.memory(clock, random, store.writer_opening(Memory, 67108864,
         store.default_settings())))
-    let tables = result.unwrap(store.bind_declaration(mut db, Migrate, declarations))
-    let (take initial_cookie, take registration) = auth.fresh(random)
-    let registration_input: (auth.Tables, auth.Registration) = (clone(tables.sessions),
-        take registration)
-    let saved: store.Outcome[(), auth.Error] = result.unwrap(store.run(mut db, None,
-        take registration_input, fn(mut tx: store.Tx, input: (auth.Tables, auth.Registration)) ->
-        Result[(), auth.Error] {
-        auth.create(mut tx, input.0, input.1, b"writer", 60000, 60000)
-    }))
-    if let Committed(_) = saved {} else {
-        fail("persist test session")
-    }
-    let branch = store.main_branch(db)
-    let head = result.unwrap(store.follow(mut db, branch))
-    let (monitor, take monitor_task) = result.unwrap(auth.monitor(tasks, clock, result.unwrap(
-        store.reader(db, 0)), head, tables.sessions, 8, 1048576))
-    result.unwrap(channel.send(ready, (clone(tables.blobs), take initial_cookie)))
+    let blobs = result.unwrap(store.bind_declaration(mut db, Migrate, declarations))
+    let expires_at_ms = host.wall_ms(clock) + 60000
+    let (guard, take probes): (Sender[std.stream_watch.Probe], Receiver[std.stream_watch.Probe]) =
+        channel.new(8)
+    let monitor_task = task.spawn(tasks, bytes 1048576, (clock, expires_at_ms, take probes),
+        probe_session)
+    result.unwrap(channel.send(ready, clone(blobs)))
     while let Ok(take command) = channel.receive(incoming) {
         match take command {
             Save(take cookie, take operation, take to) => {
@@ -112,7 +104,7 @@ fn run_writer(take job: Writer) waits {
                     Abort(id) => Some(id),
                     _ => None,
                 }
-                let input = WriteInput(tables: clone(tables), cookie: take cookie,
+                let input = WriteInput(blobs: clone(blobs), cookie: take cookie, expires_at_ms,
                     operation: take operation)
                 let result_write: Result[store.Outcome[http.Receipt, WriteError], store.Error] =
                     store.run(mut db, None, take input, write_blob)
@@ -125,8 +117,7 @@ fn run_writer(take job: Writer) waits {
                     let _ = channel.try_send(progress, ())
                 }
                 if let Some(id) = abandoned {
-                    let staged_input: (store.Blobs[String], store.BlobUpload) = (clone(
-                        tables.blobs), id)
+                    let staged_input: (store.Blobs[String], store.BlobUpload) = (clone(blobs), id)
                     let staged: store.Outcome[bool, store.Error] = result.unwrap(store.run(mut db,
                         None, take staged_input, fn(mut tx: store.Tx, args: (store.Blobs[String],
                         store.BlobUpload)) -> Result[bool, store.Error] {
@@ -145,12 +136,14 @@ fn run_writer(take job: Writer) waits {
             Open(take cookie, take to) => {
                 let reader = result.unwrap(store.reader(db, 0))
                 let snap = store.snapshot(db)
-                let access = auth.bind_session(reader, snap, tables.sessions, cookie, 7, clock,
-                    monitor)
-                let opened = match take access {
-                    Ok(take binding) => Some(Opened(reader: take reader, snapshot: take snap,
-                        access: take binding)),
-                    Error(_) => None,
+                let opened = if cookie == TEST_COOKIE && host.wall_ms(clock) < expires_at_ms {
+                    let caller = store.Caller(issuer: 7u8, subject: b"writer")
+                    let access = runner.LiveBinding(binding: runner.BoundCaller(caller: take caller,
+                        expires_at_ms: Some(expires_at_ms)), guard: Some(
+                        std.stream_watch.release_guard(guard, b"writer")))
+                    Some(Opened(reader: take reader, snapshot: take snap, access: take access))
+                } else {
+                    None
                 }
                 let _ = channel.send(to, take opened)
             },
@@ -256,7 +249,6 @@ fn serve_reads(take work: (Receiver[http.ReadJob[String]], Tasks)) -> u64 waits 
 
 type TestServer {
     address: Addr,
-    cookie: String,
     server: Task[()],
     reader: Task[u64],
     writer: Task[()],
@@ -267,14 +259,14 @@ type TestServer {
 
 fn start_server(clock: Clock, random: Random, tasks: Tasks, net: Net) -> TestServer waits {
     let (commands, incoming): (Sender[Command], Receiver[Command]) = channel.new(8)
-    let (ready, initialized): (Sender[(store.Blobs[String], String)], Receiver[(store.Blobs[String],
-        String)]) = channel.new(1)
+    let (ready, initialized): (Sender[store.Blobs[String]], Receiver[store.Blobs[String]]) =
+        channel.new(1)
     let (aborts, aborted): (Sender[bool], Receiver[bool]) = channel.new(4)
     let (progress, appended): (Sender[()], Receiver[()]) = channel.new(1)
     let writer = task.spawn(tasks, bytes 50331648, Writer(clock, random, tasks,
         commands: take incoming, ready: take ready, aborted: take aborts, appended: take progress),
         run_writer)
-    let (take blobs, take cookie) = result.unwrap(channel.receive(initialized))
+    let blobs = result.unwrap(channel.receive(initialized))
     let (read, reads): (Sender[http.ReadJob[String]], Receiver[http.ReadJob[String]]) = channel.new(
         2)
     let reader = task.spawn(tasks, bytes 1048576, (take reads, tasks), serve_reads)
@@ -283,8 +275,8 @@ fn start_server(clock: Clock, random: Random, tasks: Tasks, net: Net) -> TestSer
     let state = ServerState(blobs: take blobs, store: take commands, reads: take read, random)
     let server = task.spawn(tasks, bytes 16777216, ListenerJob(listener: take listener, clock,
         tasks, state: take state, stop: take stopped), serve_http)
-    TestServer(address, cookie: take cookie, server: take server, reader: take reader,
-        writer: take writer, stop: take stop, aborted: take aborted, appended: take appended)
+    TestServer(address, server: take server, reader: take reader, writer: take writer,
+        stop: take stop, aborted: take aborted, appended: take appended)
 }
 
 /// Returns the bytes the read pool copied out of Store.
@@ -334,7 +326,7 @@ fn field(client: std.http_client.Connection, name: Bytes) -> Bytes {
 
 fn request(n: Net, c: Clock, test: TestServer, method: String, target: String, extra: Option[(
     String, String)]) -> std.http_client.Connection waits {
-    let mut client = dial(n, c, test.address, method, target, test.cookie, extra, Fixed(0))
+    let mut client = dial(n, c, test.address, method, target, TEST_COOKIE, extra, Fixed(0))
     result.unwrap(std.http_client.finish_request(mut client, BODY_MAX + 4096))
     take client
 }
@@ -418,7 +410,7 @@ fn expect_multipart(mut client: std.http_client.Connection) waits {
 @test
 fn blob_http_round_trip(c: Clock, random: Random, tasks: Tasks, net: Net) -> Result[(), ()] waits {
     let test = start_server(c, random, tasks, net)
-    let mut upload = dial(net, c, test.address, "POST", "/data", test.cookie, None, Chunked)
+    let mut upload = dial(net, c, test.address, "POST", "/data", TEST_COOKIE, None, Chunked)
     send_blob(mut upload, WIDTH + 17)
     result.unwrap(channel.receive_until(test.appended, At(c, deadline(c))))
     expect_status(request(net, c, test, "GET", "/data", None), 404)
@@ -478,7 +470,7 @@ fn blob_http_round_trip(c: Clock, random: Random, tasks: Tasks, net: Net) -> Res
 fn blob_download_copies_each_store_chunk_once(c: Clock, random: Random, tasks: Tasks, net: Net) ->
     Result[(), ()] waits {
     let test = start_server(c, random, tasks, net)
-    let mut upload = dial(net, c, test.address, "POST", "/whole", test.cookie, None, Chunked)
+    let mut upload = dial(net, c, test.address, "POST", "/whole", TEST_COOKIE, None, Chunked)
     send_blob(mut upload, BODY_MAX)
     result.unwrap(std.http_client.finish_request(mut upload, 0))
     expect_status(take upload, 201)
@@ -504,7 +496,7 @@ fn blob_http_aborts_and_checks_authority(c: Clock, random: Random, tasks: Tasks,
     let mut forbidden = dial(net, c, test.address, "GET", "/data", "invalid", None, Fixed(0))
     result.unwrap(std.http_client.finish_request(mut forbidden, 0))
     expect_status(take forbidden, 403)
-    let mut over = dial(net, c, test.address, "POST", "/over", test.cookie, None, Chunked)
+    let mut over = dial(net, c, test.address, "POST", "/over", TEST_COOKIE, None, Chunked)
     send_blob(mut over, BODY_MAX + 1)
     result.unwrap(std.http_client.finish_request(mut over, 0))
     expect_status(take over, 413)
@@ -512,7 +504,7 @@ fn blob_http_aborts_and_checks_authority(c: Clock, random: Random, tasks: Tasks,
         fail("over-limit upload remains staged")
     }
     while let Ok(()) = channel.try_receive(test.appended) {}
-    let mut incomplete = dial(net, c, test.address, "POST", "/incomplete", test.cookie, None,
+    let mut incomplete = dial(net, c, test.address, "POST", "/incomplete", TEST_COOKIE, None,
         Chunked)
     send_blob(mut incomplete, WIDTH + 12)
     result.unwrap(channel.receive_until(test.appended, At(c, deadline(c))))
@@ -520,14 +512,14 @@ fn blob_http_aborts_and_checks_authority(c: Clock, random: Random, tasks: Tasks,
     if !result.unwrap(channel.receive_until(test.aborted, At(c, deadline(c)))) {
         fail("disconnected upload remains staged")
     }
-    let mut quota = dial(net, c, test.address, "POST", "/quota/quota", test.cookie, None, Chunked)
+    let mut quota = dial(net, c, test.address, "POST", "/quota/quota", TEST_COOKIE, None, Chunked)
     send_blob(mut quota, BODY_MAX + 1)
     result.unwrap(std.http_client.finish_request(mut quota, 0))
     expect_status(take quota, 503)
     if !result.unwrap(channel.receive_until(test.aborted, At(c, deadline(c)))) {
         fail("Store quota refused without cleanup")
     }
-    let mut refused = dial(net, c, test.address, "POST", "/refused", test.cookie, None, Chunked)
+    let mut refused = dial(net, c, test.address, "POST", "/refused", TEST_COOKIE, None, Chunked)
     send_blob(mut refused, WIDTH + 12)
     result.unwrap(std.http_client.finish_request(mut refused, 0))
     expect_status(take refused, 403)
@@ -556,7 +548,7 @@ fn blob_http_expiry_cuts_off_open_body(random: Random, tasks: Tasks) -> Result[(
     let (net, take port) = provide.net(bytes 65536)
     let net_task = task.spawn(tasks, bytes 4194304, (c, take port, tasks, net), serve_test_net)
     let test = start_server(c, random, tasks, net)
-    let mut upload = dial(net, c, test.address, "POST", "/expiring", test.cookie, None, Chunked)
+    let mut upload = dial(net, c, test.address, "POST", "/expiring", TEST_COOKIE, None, Chunked)
     send_blob(mut upload, BODY_MAX)
     result.unwrap(std.http_client.finish_request(mut upload, 0))
     expect_status(take upload, 201)
