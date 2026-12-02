@@ -22,18 +22,20 @@ jobs:
     defaults:
       run:
         shell: bash
+        working-directory: library
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          path: library
           persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: hirsel-lang/hirsel
           ref: 1827038d7c83038a4d8fb3879efccf4d62fb4b79
-          path: .hirsel-source
+          path: hirsel-source
           persist-credentials: false
       - name: Build the pinned Hirsel toolchain
-        working-directory: .hirsel-source
+        working-directory: hirsel-source
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap lld python3-venv zstd
