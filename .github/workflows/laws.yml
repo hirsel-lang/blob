@@ -1,0 +1,58 @@
+name: Blob laws
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  HIRSEL_JOBS: "2"
+
+jobs:
+  laws:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: hirsel-lang/hirsel
+          ref: 1827038d7c83038a4d8fb3879efccf4d62fb4b79
+          path: .hirsel-source
+          persist-credentials: false
+      - name: Build the pinned Hirsel toolchain
+        working-directory: .hirsel-source
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap lld python3-venv zstd
+          rustup toolchain install --no-self-update
+          cargo fetch --locked
+          python3 tools/buck2/prepare.py --local
+          prefix=$(.buck2/bin/buck2 build -j2 --show-full-simple-output //:hirsel-toolchain)
+          test -x "$prefix/hirsel"
+          echo "$prefix" >> "$GITHUB_PATH"
+      - name: Fetch pinned dependencies
+        run: hirsel fetch . --locked
+      - name: Check, audit, pack, and test Blob
+        run: |
+          hirsel fmt --check ./*.hirsel hirsel.hcfg
+          hirsel check . --frozen
+          hirsel audit . --frozen
+          hirsel pack . --frozen -o "$RUNNER_TEMP/blob.hpkg"
+          for backend in cranelift llvm; do
+            hirsel test . --locked --backend "$backend" --rerun --test-timeout 300 |
+              tee "$RUNNER_TEMP/laws.log"
+            grep -Eq '^test result: [1-9][0-9]* passed, 0 failed, 0 timed out, 0 cached, 0 not run' "$RUNNER_TEMP/laws.log"
+          done

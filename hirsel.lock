@@ -1,0 +1,44 @@
+# hirsel.lock: written by hirsel; do not edit.
+version = 2
+
+[[package]]
+id = "hirsel.ai/auth@1"
+version = "1.0.0"
+root = "sha256:f0c77626a4d1212c542382739b521a051f8a23e10bb607a2a3f1fd97d1f4358e"
+source = "git:https://github.com/hirsel-lang/durable#02984246e746bb0f397ef2ee92c6740fb5249a1a/auth"
+edges = ["hirsel.ai/effect@1", "runner@1", "std@1", "store@1"]
+
+[[package]]
+id = "hirsel.ai/blob@1"
+version = "1.0.0"
+source = "member:."
+edges = ["hirsel.ai/auth@1", "runner@1", "std@1", "store@1"]
+
+[[package]]
+id = "hirsel.ai/effect@1"
+version = "1.0.0"
+root = "sha256:86e9cc4ec4aa9dc6524a27bad430310988ea44063561ad27d918acef5d3ef0be"
+source = "via:hirsel.ai/auth@1"
+edges = ["runner@1", "std@1", "store@1"]
+
+[[package]]
+id = "hirsel.ai/h2@4"
+version = "4.1.0"
+root = "sha256:bbf14fdc411a7a8e23323dfe9fb83a2794f6dda7efd66c0d4e1f439f31a977fc"
+source = "via:runner@1"
+edges = ["std@1"]
+
+[[package]]
+id = "runner@1"
+source = "toolchain"
+edges = ["hirsel.ai/h2@4", "std@1", "store@1"]
+
+[[package]]
+id = "std@1"
+source = "toolchain"
+edges = []
+
+[[package]]
+id = "store@1"
+source = "toolchain"
+edges = ["std@1"]
