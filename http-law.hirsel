@@ -1,7 +1,7 @@
 @test
 fn content_disposition_sanitizes_filename() -> Result[(), ()] {
-    if std.http_object.attachment(Some(b"..\\part/name\"\r\nX-Test: yes")) !=
-        b"attachment; filename=\"_part_name___X-Test_ yes\"" || std.http_object.attachment(None) !=
+    if std.http_range.attachment(Some(b"..\\part/name\"\r\nX-Test: yes")) !=
+        b"attachment; filename=\"_part_name___X-Test_ yes\"" || std.http_range.attachment(None) !=
         b"attachment" {
         fail("unsafe or missing Content-Disposition")
     }
