@@ -4,8 +4,8 @@ version = 2
 [[package]]
 id = "hirsel.ai/auth@1"
 version = "1.0.0"
-root = "sha256:f0c77626a4d1212c542382739b521a051f8a23e10bb607a2a3f1fd97d1f4358e"
-source = "git:https://github.com/hirsel-lang/durable#02984246e746bb0f397ef2ee92c6740fb5249a1a/auth"
+root = "sha256:97ca4db16f2918b66bd20e9e6b70254f3e10514988a107aa05310ce6f9bba80c"
+source = "git:https://github.com/hirsel-lang/durable#81feb4393cbae6a663fb4d3d5568bc2c24f85932/auth"
 edges = ["hirsel.ai/effect@1", "runner@1", "std@1", "store@1"]
 
 [[package]]
