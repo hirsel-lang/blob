@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/blob",
-    version: "1.0.0",
+    version: "1.1.0",
     min_hirsel: "0.4.4",
     description: Some("HTTP upload and download routes for Store blob collections."),
     charge: ChargeV1,

@@ -27,13 +27,19 @@ Authorize the key before serving it. Supply `Bound` with the request's
 revocation checks. Pass a reader and snapshot from the same Store. Give
 the route a stream allowance and a send endpoint for a bounded read queue.
 The listener's owner scope runs `serve_reads` with that queue, its
-worker count and the per-worker byte allowance. A worker reads each chunk
-from Store once, keeps it in a `Shared[Bytes]` while pulls stay inside it,
+worker count, the maximum Store chunk size (`store.blob_limits(collection).chunk`),
+and the per-worker byte allowance. A worker reads each chunk from Store once,
+keeps it in a `Shared[Bytes]` only while unread bytes remain in that chunk,
 and answers each pull with a slice of it that the stream writer sends
-without a copy. The worker allowance covers three chunks: the one it keeps
-and the two that queued body items can still hold. Choose stream event space
-for one output item and the pull request. Credit bounds the number of queued
-output items. `serve_reads` returns the bytes its workers read from Store.
+without a copy. `serve_reads` validates `bytes_per_worker` upfront against
+`min_worker_bytes(chunk_bytes)` (one chunk plus overhead) and returns
+`Error(WorkerBytesTooSmall(..))` when below the floor. When the allowance fits
+one chunk, chunk-crossing reads release the prior chunk and wait for any
+in-flight slice to finish before reading the next chunk; giving at least
+`2 * min_worker_bytes(chunk_bytes)` allows pipelined reads across chunk
+boundaries. Choose stream event space for one output item and the pull request.
+Credit bounds the number of queued output items. `serve_reads` returns
+`Ok(bytes_read)` once the job queue closes and every transfer ends.
 
 The response retains its snapshot while pulling chunks. HEAD and
 conditional refusals release the reader without sending a read job. GET
