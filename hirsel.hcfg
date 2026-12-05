@@ -13,7 +13,12 @@ pkg_v1.Package(
     tests: Some(Tests(
         sources: [("http-law.hirsel", "laws")],
         root_limit: Some(134217728),
-        runs: [],
+        runs: [
+            ("hirsel.ai/blob@1/laws/blob_http_tiered_cold_twin_matches_memory",
+                TestRun(root_limit: Some(201326592))),
+            ("hirsel.ai/blob@1/laws/blob_http_upload_power_cut_recovers",
+                TestRun(root_limit: Some(201326592))),
+        ],
         grants: [Clock, Random, Tasks, Net(Listen(cidr: "127.0.0.0/8", first_port: 0,
             last_port: 65535)), Net(Connect(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535))],
     )),
