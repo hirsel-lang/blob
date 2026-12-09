@@ -1,8 +1,8 @@
 @test
 fn content_disposition_sanitizes_filename() -> Result[(), ()] {
-    if std.http_range.attachment(Some(b"..\\part/name\"\r\nX-Test: yes")) !=
-        b"attachment; filename=\"_part_name___X-Test_ yes\"" || std.http_range.attachment(None) !=
-        b"attachment" {
+    if std.http_range.attachment(Some(b"..\\part/name\"\r\nX-Test: yes"))
+        != b"attachment; filename=\"_part_name___X-Test_ yes\""
+        || std.http_range.attachment(None) != b"attachment" {
         fail("unsafe or missing Content-Disposition")
     }
     Ok(())
@@ -17,8 +17,12 @@ const BODY_MAX: u64 = 49152
 const TEST_COOKIE: String = "blob-test-writer"
 
 fn declarations(mut schema: store.Declare) -> Result[store.Blobs[String], store.Error] {
-    store.declare_blobs(mut schema, "blobs", std.codec.key_string(),
-        store.BlobLimits(chunk: 512, max: BODY_MAX))
+    store.declare_blobs(
+        mut schema,
+        "blobs",
+        std.codec.key_string(),
+        store.BlobLimits(chunk: 512, max: BODY_MAX),
+    )
 }
 
 type WriteError: codec + send = Forbidden | StoreFailure
@@ -80,28 +84,40 @@ const STEPS: u64 = 100000000
 
 fn tiered_settings() -> store.Settings {
     let mut settings = store.default_settings()
-    settings.resident_limit = Some(182375272)
+    settings.resident_limit = Some(200135528)
     settings.checkpoint_bytes = Some(4096)
     settings.pack_bytes = Some(8192)
     settings.writer_pin_bytes = Some(34471936)
-    settings.cache_bytes = Some(52232192)
+    settings.cache_bytes = Some(69992448)
     take settings
 }
 
 // The open Store, its collection, the reader pin it needs and whether it is on
 // disk. A Tiered Reader pins one value and its pages.
-fn open_writer(clock: Clock, random: Random, tasks: Tasks, take backing: Backing) -> Result[(
-    store.Db, store.Blobs[String], u64, bool), store.Error] waits {
+fn open_writer(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    take backing: Backing,
+) -> Result[(store.Db, store.Blobs[String], u64, bool), store.Error] waits {
     match take backing {
         InMemory => {
-            let mut db = store.memory(clock, random,
-                store.writer_opening(Memory, 67108864, store.default_settings()))?
+            let mut db = store.memory(
+                clock,
+                random,
+                store.writer_opening(Memory, 67108864, store.default_settings()),
+            )?
             let blobs = store.bind_declaration(mut db, Migrate, declarations)?
             Ok((take db, take blobs, 0, false))
         },
         OnDisk(take dir) => {
-            let mut db = store.open(tasks, take dir, clock, random,
-                store.writer_opening(Directory, 2147483648, tiered_settings()))?
+            let mut db = store.open(
+                tasks,
+                take dir,
+                clock,
+                random,
+                store.writer_opening(Directory, 2147483648, tiered_settings()),
+            )?
             let blobs = store.bind_declaration(mut db, Migrate, declarations)?
             let (_, id) = store.blobs_identity(blobs)
             store.set_residency(mut db, id, Tiered)?
@@ -121,8 +137,11 @@ fn sweep_blobs(mut tx: store.Tx, blobs: store.Blobs[String]) -> Result[u64, stor
 
 // Commits `work` and waits until it is durable, so a reply follows the commit
 // that a power cut can no longer take back.
-fn commit[I: inert, R, E](mut db: store.Db, input: I, work: fn(mut store.Tx, I) -> Result[R, E]) ->
-    Result[Result[R, E], ()] waits {
+fn commit[I: inert, R, E](
+    mut db: store.Db,
+    input: I,
+    work: fn(mut store.Tx, I) -> Result[R, E],
+) -> Result[Result[R, E], ()] waits {
     match store.run(mut db, Some(STEPS), input, work) {
         Ok(Committed(store.Done(value: take value, ticket, ..))) => {
             store.durable(mut db, ticket) ?=> |_| ()
@@ -152,17 +171,35 @@ type Writer: send {
 }
 
 fn run_writer(take job: Writer) waits {
-    let Writer(clock, random, tasks, backing: take backing, commands: take incoming,
-        ready: take ready, aborted: take aborts, appended: take progress) = take job
-    let (take opened_db, take blobs, pin, disk) = result.unwrap(
-        open_writer(clock, random, tasks, take backing))
+    let Writer(
+        clock,
+        random,
+        tasks,
+        backing: take backing,
+        commands: take incoming,
+        ready: take ready,
+        aborted: take aborts,
+        appended: take progress,
+    ) = take job
+    let (
+        take opened_db,
+        take blobs,
+        pin,
+        disk,
+    ) = result.unwrap(open_writer(clock, random, tasks, take backing))
     let mut db = take opened_db
     let mut healthy = true
     let expires_at_ms = host.wall_ms(clock) + 60000
-    let (guard, take probes): (Sender[std.stream_watch.Probe], Receiver[std.stream_watch.Probe]) =
-        channel.new(8)
-    let monitor_task = task.spawn(tasks, bytes 1048576, (clock, expires_at_ms, take probes),
-        probe_session)
+    let (
+        guard,
+        take probes,
+    ): (Sender[std.stream_watch.Probe], Receiver[std.stream_watch.Probe]) = channel.new(8)
+    let monitor_task = task.spawn(
+        tasks,
+        bytes 1048576,
+        (clock, expires_at_ms, take probes),
+        probe_session,
+    )
     result.unwrap(channel.send(ready, clone(blobs)))
     while let Ok(take command) = channel.receive(incoming) {
         match take command {
@@ -171,10 +208,16 @@ fn run_writer(take job: Writer) waits {
                     Abort(id) => Some(id),
                     _ => None,
                 }
-                let input = WriteInput(blobs: clone(blobs), cookie: take cookie, expires_at_ms,
-                    operation: take operation)
-                let written: Result[http.Receipt, WriteError] = match commit(mut db, input,
-                    write_blob) {
+                let input = WriteInput(
+                    blobs: clone(blobs),
+                    cookie: take cookie,
+                    expires_at_ms,
+                    operation: take operation,
+                )
+                let written: Result[
+                    http.Receipt,
+                    WriteError,
+                ] = match commit(mut db, input, write_blob) {
                     Ok(take settled) => take settled,
                     Error(()) => {
                         healthy = false
@@ -186,12 +229,18 @@ fn run_writer(take job: Writer) waits {
                 }
                 if let Some(id) = abandoned {
                     let staged_input: (store.Blobs[String], store.BlobUpload) = (clone(blobs), id)
-                    let gone = match commit(mut db, staged_input, fn(mut tx: store.Tx, args: (
-                        store.Blobs[String], store.BlobUpload)) -> Result[bool, store.Error] {
-                        let gone = store.blob_staged(tx, args.0, args.1)? == None
-                        let _ = store.blob_sweep(mut tx, args.0, 0, BODY_MAX / WIDTH + 2)?
-                        Ok(gone)
-                    }) {
+                    let gone = match commit(
+                        mut db,
+                        staged_input,
+                        fn(
+                            mut tx: store.Tx,
+                            args: (store.Blobs[String], store.BlobUpload),
+                        ) -> Result[bool, store.Error] {
+                            let gone = store.blob_staged(tx, args.0, args.1)? == None
+                            let _ = store.blob_sweep(mut tx, args.0, 0, BODY_MAX / WIDTH + 2)?
+                            Ok(gone)
+                        },
+                    ) {
                         Ok(Ok(gone)) => gone,
                         _ => false,
                     }
@@ -200,13 +249,17 @@ fn run_writer(take job: Writer) waits {
                 let _ = channel.send(to, take written)
             },
             Open(take cookie, take to) => {
-                let reader = result.unwrap(store.reader(db, pin))
+                let reader = result.unwrap(store.reader(db))
                 let snap = store.snapshot(db)
                 let opened = if cookie == TEST_COOKIE && host.wall_ms(clock) < expires_at_ms {
                     let caller = store.Caller(issuer: 7u8, subject: b"writer")
-                    let access = runner.LiveBinding(binding: runner.BoundCaller(caller: take caller,
-                        expires_at_ms: Some(expires_at_ms)),
-                        guard: Some(std.stream_watch.release_guard(guard, b"writer")))
+                    let access = runner.LiveBinding(
+                        binding: runner.BoundCaller(
+                            caller: take caller,
+                            expires_at_ms: Some(expires_at_ms),
+                        ),
+                        guard: Some(std.stream_watch.release_guard(guard, b"writer")),
+                    )
                     Some(Opened(reader: take reader, snapshot: take snap, access: take access))
                 } else {
                     None
@@ -269,8 +322,12 @@ fn reply(code: u16) -> Result[std.http.Outcome, std.http.HandlerError] {
     std.http.empty_reply(code, true)
 }
 
-fn upload_route(req: std.http.Request, _scratch: Region, mut body: std.http.Responder,
-    state: ServerState) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+fn upload_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut body: std.http.Responder,
+    state: ServerState,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let Some(key) = std.http.capture(req, "key") else {
         return reply(400)
     }
@@ -278,12 +335,18 @@ fn upload_route(req: std.http.Request, _scratch: Region, mut body: std.http.Resp
         return reply(401)
     }
     let cookie = result.unwrap(string.from_utf8(std.http.copy_bytes(raw)))
-    let dispatch = scoped fn(take operation: http.Write[String]) -> Result[http.Receipt,
-        WriteError] waits {
-        let (to, from): (Sender[Result[http.Receipt, WriteError]], Receiver[Result[http.Receipt,
-            WriteError]]) = channel.new(1)
-        channel.send(state.store, Save(string.from(cookie), take operation,
-            take to)) ?=> |_| StoreFailure
+    let dispatch = scoped fn(
+        take operation: http.Write[String],
+    ) -> Result[http.Receipt, WriteError] waits {
+        let (
+            to,
+            from,
+        ): (
+            Sender[Result[http.Receipt, WriteError]],
+            Receiver[Result[http.Receipt, WriteError]],
+        ) = channel.new(1)
+        channel.send(state.store, Save(string.from(cookie), take operation, take to))
+            ?=> |_| StoreFailure
         (channel.receive(from) ?=> |_| StoreFailure)
     }
     match http.upload(mut body, state.blobs, string.from(key), dispatch) {
@@ -294,8 +357,12 @@ fn upload_route(req: std.http.Request, _scratch: Region, mut body: std.http.Resp
     }
 }
 
-fn download_route(req: std.http.Request, _scratch: Region, mut _body: std.http.Responder,
-    state: ServerState) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+fn download_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _body: std.http.Responder,
+    state: ServerState,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let Some(key) = std.http.capture(req, "key") else {
         return reply(400)
     }
@@ -305,18 +372,33 @@ fn download_route(req: std.http.Request, _scratch: Region, mut _body: std.http.R
     let cookie = result.unwrap(string.from_utf8(std.http.copy_bytes(raw)))
     let (to, from): (Sender[Option[Opened]], Receiver[Option[Opened]]) = channel.new(1)
     result.unwrap(channel.send(state.store, Open(take cookie, take to)))
-    let Some(Opened(reader: take reader, snapshot: take snap, access: take access)) = result.unwrap(
-        channel.receive(from)) else {
+    let Some(
+        Opened(reader: take reader, snapshot: take snap, access: take access),
+    ) = result.unwrap(channel.receive(from)) else {
         return reply(403)
     }
     // Items narrower than a chunk, so each Store chunk serves several pulls.
     let bounds = std.stream.Bounds(event_max: 256, producer_bytes: 32768, producer_steps: 1000000)
-    http.serve(req, take reader, take snap, state.blobs, key, Some(b"../sample.bin"), bounds,
-        state.random, Bound(take access), state.reads)
+    http.serve(
+        req,
+        take reader,
+        take snap,
+        state.blobs,
+        key,
+        Some(b"../sample.bin"),
+        bounds,
+        state.random,
+        Bound(take access),
+        state.reads,
+    )
 }
 
-fn delete_route(req: std.http.Request, _scratch: Region, mut _body: std.http.Responder,
-    state: ServerState) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+fn delete_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _body: std.http.Responder,
+    state: ServerState,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let Some(key) = std.http.capture(req, "key") else {
         return reply(400)
     }
@@ -344,19 +426,54 @@ type ListenerJob: send {
 
 fn serve_http(take job: ListenerJob) waits {
     let (budget_log, _) = provide.stderr(bytes 0, None)
-    let ListenerJob(listener: take socket, clock, tasks, state: take state, stop: take stop) =
-        take job
+    let ListenerJob(
+        listener: take socket,
+        clock,
+        tasks,
+        state: take state,
+        stop: take stop,
+    ) = take job
     let mut routes: std.router.Builder[ServerState] = std.router.builder()
-    result.unwrap(
-        std.router.add(mut routes, "POST", "/{key}", http.upload_route(upload_route, BODY_MAX)))
-    result.unwrap(std.router.add(mut routes, "POST", "/quota/{key}",
-        http.upload_route(upload_route, BODY_MAX + WIDTH)))
-    result.unwrap(std.router.add(mut routes, "GET", "/{key}", std.router.Route(
-        handler: download_route, body_max: None, upgrade_bytes: None, stream_bytes: Some(131072),
-        steps: None)))
-    result.unwrap(std.router.add(mut routes, "DELETE", "/{key}", std.router.Route(
-        handler: delete_route, body_max: None, upgrade_bytes: None, stream_bytes: None,
-        steps: None)))
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "POST",
+        "/{key}",
+        http.upload_route(upload_route, BODY_MAX),
+    ))
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "POST",
+        "/quota/{key}",
+        http.upload_route(upload_route, BODY_MAX + WIDTH),
+    ))
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "GET",
+        "/{key}",
+        std.router.Route(
+            handler: download_route,
+            body_max: None,
+            upgrade_bytes: None,
+            stream_bytes: Some(131072),
+            steps: None,
+        ),
+    ))
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "DELETE",
+        "/{key}",
+        std.router.Route(
+            handler: delete_route,
+            body_max: None,
+            upgrade_bytes: None,
+            stream_bytes: None,
+            steps: None,
+        ),
+    ))
     let mut cfg = std.http.defaults()
     cfg.sockets_max = 8
     cfg.conns_max = 4
@@ -370,11 +487,25 @@ fn serve_http(take job: ListenerJob) waits {
     let mut sockets: List[Listener] = list.with_capacity(1)
     list.push(mut sockets, take socket)
     let make: scoped[view] fn() -> ServerState = fn() -> ServerState {
-        ServerState(blobs: clone(state.blobs), store: channel.sender(state.store),
-            reads: channel.sender(state.reads), random: state.random)
+        ServerState(
+            blobs: clone(state.blobs),
+            store: channel.sender(state.store),
+            reads: channel.sender(state.reads),
+            random: state.random,
+        )
     }
-    result.unwrap(std.http.serve_with_factory(take sockets, clock, tasks, budget_log, take cfg,
-        result.unwrap(std.router.build(take routes)), 4096, make, Some(take stop)))
+    result
+        .unwrap(std.http.serve_with_factory(
+        take sockets,
+        clock,
+        tasks,
+        budget_log,
+        take cfg,
+        result.unwrap(std.router.build(take routes)),
+        4096,
+        make,
+        Some(take stop),
+    ))
 }
 
 fn serve_reads(take work: (Receiver[http.ReadJob[String]], Tasks)) -> u64 waits {
@@ -393,40 +524,78 @@ type TestServer {
     control: Sender[Command],
 }
 
-fn start_server(clock: Clock, random: Random, tasks: Tasks, net: Net, take backing: Backing) ->
-    TestServer waits {
+fn start_server(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    take backing: Backing,
+) -> TestServer waits {
     let (commands, incoming): (Sender[Command], Receiver[Command]) = channel.new(8)
     let control = channel.sender(commands)
-    let (ready, initialized): (Sender[store.Blobs[String]], Receiver[store.Blobs[String]]) =
-        channel.new(1)
+    let (
+        ready,
+        initialized,
+    ): (Sender[store.Blobs[String]], Receiver[store.Blobs[String]]) = channel.new(1)
     let (aborts, aborted): (Sender[bool], Receiver[bool]) = channel.new(4)
     let (progress, appended): (Sender[()], Receiver[()]) = channel.new(1)
     // A Tiered Directory Store also funds its cache, pager and reader pins.
     let writer_bytes = match backing {
         InMemory => 50331648u64,
-        OnDisk(_) => 100663296,
+        OnDisk(_) => 134217728,
     }
-    let writer = task.spawn(tasks, bytes writer_bytes, Writer(clock, random, tasks,
-        backing: take backing, commands: take incoming, ready: take ready, aborted: take aborts,
-        appended: take progress), run_writer)
+    let writer = task.spawn(
+        tasks,
+        bytes writer_bytes,
+        Writer(
+            clock,
+            random,
+            tasks,
+            backing: take backing,
+            commands: take incoming,
+            ready: take ready,
+            aborted: take aborts,
+            appended: take progress,
+        ),
+        run_writer,
+    )
     let blobs = result.unwrap(channel.receive(initialized))
-    let (read, reads): (Sender[http.ReadJob[String]], Receiver[http.ReadJob[String]]) = channel.new(
-        2)
+    let (
+        read,
+        reads,
+    ): (Sender[http.ReadJob[String]], Receiver[http.ReadJob[String]]) = channel.new(2)
     let reader = task.spawn(tasks, bytes 1048576, (take reads, tasks), serve_reads)
     let (take listener, address) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
     let (stop, stopped): (Sender[u64], Receiver[u64]) = channel.new(1)
     let state = ServerState(blobs: take blobs, store: take commands, reads: take read, random)
-    let server = task.spawn(tasks, bytes 16777216,
+    let server = task.spawn(
+        tasks,
+        bytes 16777216,
         ListenerJob(listener: take listener, clock, tasks, state: take state, stop: take stopped),
-        serve_http)
-    TestServer(address, server: take server, reader: take reader, writer: take writer,
-        stop: take stop, aborted: take aborted, appended: take appended, control: take control)
+        serve_http,
+    )
+    TestServer(
+        address,
+        server: take server,
+        reader: take reader,
+        writer: take writer,
+        stop: take stop,
+        aborted: take aborted,
+        appended: take appended,
+        control: take control,
+    )
 }
 
 /// Returns the bytes the read pool copied out of Store.
 fn finish_server(take test: TestServer) -> u64 waits {
-    let TestServer(server: take server, reader: take reader, writer: take writer, stop: take stop,
-        control: take control, ..) = take test
+    let TestServer(
+        server: take server,
+        reader: take reader,
+        writer: take writer,
+        stop: take stop,
+        control: take control,
+        ..,
+    ) = take test
     drop(take control)
     result.unwrap(channel.send(stop, 0))
     result.unwrap(task.join(take server))
@@ -439,19 +608,47 @@ fn deadline(c: Clock) -> u64 {
     std.clock.deadline_after_ms(host.mono_ns(c), 8000)
 }
 
-fn dial(n: Net, c: Clock, address: Addr, method: String, target: String, cookie: String,
-    extra: Option[(String, String)], take framing: std.http_client.RequestBody) ->
-    std.http_client.Connection waits {
+fn dial(
+    n: Net,
+    c: Clock,
+    address: Addr,
+    method: String,
+    target: String,
+    cookie: String,
+    extra: Option[(String, String)],
+    take framing: std.http_client.RequestBody,
+) -> std.http_client.Connection waits {
     let mut fields: List[std.http_client.Header] = list.with_capacity(2)
-    list.push(mut fields, std.http_client.Header(name: "Authorization",
-        value: Public(std.http.copy_bytes(string.as_bytes(cookie)))))
+    list.push(
+        mut fields,
+        std.http_client.Header(
+            name: "Authorization",
+            value: Public(std.http.copy_bytes(string.as_bytes(cookie))),
+        ),
+    )
     if let Some((name, value)) = view extra {
-        list.push(mut fields, std.http_client.Header(name: string.from(name),
-            value: Public(std.http.copy_bytes(string.as_bytes(value)))))
+        list.push(
+            mut fields,
+            std.http_client.Header(
+                name: string.from(name),
+                value: Public(std.http.copy_bytes(string.as_bytes(value))),
+            ),
+        )
     }
-    result.unwrap(std.http_client.dial(n, address, "a", c, std.http_client.Request(
-        method: string.from(method), target: string.from(target), headers: take fields,
-        body: take framing), deadline(c)))
+    result
+        .unwrap(std.http_client.dial(
+        n,
+        address,
+        "a",
+        c,
+        std.http_client.Request(
+            method: string.from(method),
+            target: string.from(target),
+            headers: take fields,
+            body: take framing,
+        ),
+        deadline(c),
+    ))
 }
 
 fn status(client: std.http_client.Connection) -> u16 {
@@ -469,8 +666,14 @@ fn field(client: std.http_client.Connection, name: Bytes) -> Bytes {
     list.new()
 }
 
-fn request(n: Net, c: Clock, test: TestServer, method: String, target: String, extra: Option[(
-    String, String)]) -> std.http_client.Connection waits {
+fn request(
+    n: Net,
+    c: Clock,
+    test: TestServer,
+    method: String,
+    target: String,
+    extra: Option[(String, String)],
+) -> std.http_client.Connection waits {
     let mut client = dial(n, c, test.address, method, target, TEST_COOKIE, extra, Fixed(0))
     result.unwrap(std.http_client.finish_request(mut client, BODY_MAX + 4096))
     take client
@@ -527,20 +730,26 @@ fn expect_status(take client: std.http_client.Connection, want: u16) {
 fn expect_multipart(mut client: std.http_client.Connection) waits {
     let media = field(client, b"content-type")
     let prefix = b"multipart/byteranges; boundary="
-    if status(client) != 206 || list.len(media) <= list.len(prefix) || list.slice(media, 0,
-        list.len(prefix)) != prefix || list.len(field(client, b"content-range")) != 0 {
+    if status(client) != 206
+        || list.len(media) <= list.len(prefix)
+        || list.slice(media, 0, list.len(prefix)) != prefix
+        || list.len(field(client, b"content-range")) != 0 {
         fail("multipart head")
     }
     let boundary = list.slice(media, list.len(prefix), list.len(media))
     let mut expected = std.http.copy_bytes(b"--")
     list.extend(mut expected, boundary)
-    list.extend(mut expected,
-        b"\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 510-514/49152\r\n\r\n")
+    list.extend(
+        mut expected,
+        b"\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 510-514/49152\r\n\r\n",
+    )
     list.extend(mut expected, block(510, 5))
     list.extend(mut expected, b"\r\n--")
     list.extend(mut expected, boundary)
-    list.extend(mut expected,
-        b"\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 49149-49151/49152\r\n\r\n")
+    list.extend(
+        mut expected,
+        b"\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 49149-49151/49152\r\n\r\n",
+    )
     list.extend(mut expected, block(BODY_MAX - 3, 3))
     list.extend(mut expected, b"\r\n--")
     list.extend(mut expected, boundary)
@@ -569,18 +778,21 @@ fn blob_http_round_trip(c: Clock, random: Random, tasks: Tasks, net: Net) -> Res
     expect_status(take upload, 201)
     let mut whole = request(net, c, test, "GET", "/data", None)
     let tag = result.unwrap(string.from_utf8(field(whole, b"etag")))
-    if status(whole) != 200 || field(whole, b"content-length") != b"49152" || field(whole,
-        b"x-content-type-options") != b"nosniff" || field(whole, b"accept-ranges") != b"bytes" ||
-        field(whole, b"content-disposition") != b"attachment; filename=\"_sample.bin\"" || field(
-        whole, b"content-security-policy") != b"default-src 'none'; sandbox" {
+    if status(whole) != 200
+        || field(whole, b"content-length") != b"49152"
+        || field(whole, b"x-content-type-options") != b"nosniff"
+        || field(whole, b"accept-ranges") != b"bytes"
+        || field(whole, b"content-disposition") != b"attachment; filename=\"_sample.bin\""
+        || field(whole, b"content-security-policy") != b"default-src 'none'; sandbox" {
         fail("whole-download head")
     }
     expect_span(mut whole, 0, BODY_MAX)
     std.http_client.close(take whole)
     let mut single = request(net, c, test, "GET", "/data", Some(("Range", "bytes=510-514")))
-    if status(single) != 206 || field(single, b"content-length") != b"5" || field(single,
-        b"content-range") != b"bytes 510-514/49152" || field(single, b"etag") != string.as_bytes(
-        tag) {
+    if status(single) != 206
+        || field(single, b"content-length") != b"5"
+        || field(single, b"content-range") != b"bytes 510-514/49152"
+        || field(single, b"etag") != string.as_bytes(tag) {
         fail("single range")
     }
     expect_span(mut single, 510, 515)
@@ -598,8 +810,9 @@ fn blob_http_round_trip(c: Clock, random: Random, tasks: Tasks, net: Net) -> Res
     expect_status(request(net, c, test, "GET", "/data", Some(("If-None-Match", take weak))), 304)
     expect_status(request(net, c, test, "GET", "/data", Some(("If-Match", "\"other\""))), 412)
     let mut head = request(net, c, test, "HEAD", "/data", Some(("Range", "bytes=0-5")))
-    if status(head) != 200 || field(head, b"content-length") != b"49152" || field(head, b"etag") !=
-        string.as_bytes(tag) {
+    if status(head) != 200
+        || field(head, b"content-length") != b"49152"
+        || field(head, b"etag") != string.as_bytes(tag) {
         fail("HEAD metadata")
     }
     expect_span(mut head, 0, 0)
@@ -612,8 +825,12 @@ fn blob_http_round_trip(c: Clock, random: Random, tasks: Tasks, net: Net) -> Res
 /// re-reading a chunk per pull or copying a span out of it for the writer.
 /// Oracles: the uploaded bytes, and the blob length as the only bytes copied.
 @test
-fn blob_download_copies_each_store_chunk_once(c: Clock, random: Random, tasks: Tasks, net: Net) ->
-    Result[(), ()] waits {
+fn blob_download_copies_each_store_chunk_once(
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+) -> Result[(), ()] waits {
     let test = start_server(c, random, tasks, net, InMemory)
     let mut upload = dial(net, c, test.address, "POST", "/whole", TEST_COOKIE, None, Chunked)
     send_blob(mut upload, BODY_MAX)
@@ -632,8 +849,12 @@ fn blob_download_copies_each_store_chunk_once(c: Clock, random: Random, tasks: T
 }
 
 @test
-fn blob_http_aborts_and_checks_authority(c: Clock, random: Random, tasks: Tasks, net: Net) ->
-    Result[(), ()] waits {
+fn blob_http_aborts_and_checks_authority(
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+) -> Result[(), ()] waits {
     let test = start_server(c, random, tasks, net, InMemory)
     let mut denied = dial(net, c, test.address, "POST", "/denied", "invalid", None, Fixed(0))
     result.unwrap(std.http_client.finish_request(mut denied, 0))
@@ -649,8 +870,16 @@ fn blob_http_aborts_and_checks_authority(c: Clock, random: Random, tasks: Tasks,
         fail("over-limit upload remains staged")
     }
     while let Ok(()) = channel.try_receive(test.appended) {}
-    let mut incomplete = dial(net, c, test.address, "POST", "/incomplete", TEST_COOKIE, None,
-        Chunked)
+    let mut incomplete = dial(
+        net,
+        c,
+        test.address,
+        "POST",
+        "/incomplete",
+        TEST_COOKIE,
+        None,
+        Chunked,
+    )
     send_blob(mut incomplete, WIDTH + 12)
     result.unwrap(channel.receive_until(test.appended, At(c, deadline(c))))
     std.http_client.close(take incomplete)
@@ -741,25 +970,40 @@ const LARGE_BODY_MAX: u64 = 552960
 const WORKER_BUDGET_512K: u64 = 524288
 
 fn large_declarations(mut schema: store.Declare) -> Result[store.Blobs[String], store.Error] {
-    store.declare_blobs(mut schema, "large_blobs", std.codec.key_string(),
-        store.BlobLimits(chunk: LARGE_CHUNK, max: LARGE_BODY_MAX))
+    store.declare_blobs(
+        mut schema,
+        "large_blobs",
+        std.codec.key_string(),
+        store.BlobLimits(chunk: LARGE_CHUNK, max: LARGE_BODY_MAX),
+    )
 }
 
-fn run_large_writer(take job: (Clock, Random, Receiver[Command], Sender[store.Blobs[
-    String]])) waits {
+fn run_large_writer(
+    take job: (Clock, Random, Receiver[Command], Sender[store.Blobs[String]]),
+) waits {
     let (clock, random, take incoming, take ready) = take job
-    let mut db = result.unwrap(store.memory(clock, random,
-        store.writer_opening(Memory, 67108864, store.default_settings())))
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 67108864, store.default_settings()),
+    ))
     let blobs = result.unwrap(store.bind_declaration(mut db, Migrate, large_declarations))
     let expires_at_ms = host.wall_ms(clock) + 60000
     result.unwrap(channel.send(ready, clone(blobs)))
     while let Ok(take command) = channel.receive(incoming) {
         match take command {
             Save(take cookie, take operation, take to) => {
-                let input = WriteInput(blobs: clone(blobs), cookie: take cookie, expires_at_ms,
-                    operation: take operation)
-                let result_write: Result[store.Outcome[http.Receipt, WriteError], store.Error] =
-                    store.run(mut db, None, take input, write_blob)
+                let input = WriteInput(
+                    blobs: clone(blobs),
+                    cookie: take cookie,
+                    expires_at_ms,
+                    operation: take operation,
+                )
+                let result_write: Result[
+                    store.Outcome[http.Receipt, WriteError],
+                    store.Error,
+                ] = store.run(mut db, None, take input, write_blob)
                 let written: Result[http.Receipt, WriteError] = match take result_write {
                     Ok(Committed(store.Done(value: take receipt, ..))) => Ok(take receipt),
                     Ok(Aborted(rejected)) => Error(rejected.value),
@@ -768,12 +1012,17 @@ fn run_large_writer(take job: (Clock, Random, Receiver[Command], Sender[store.Bl
                 let _ = channel.send(to, take written)
             },
             Open(take cookie, take to) => {
-                let reader = result.unwrap(store.reader(db, 0))
+                let reader = result.unwrap(store.reader(db))
                 let snap = store.snapshot(db)
                 let opened = if cookie == TEST_COOKIE {
                     let caller = store.Caller(issuer: 7u8, subject: b"writer")
-                    let access = runner.LiveBinding(binding: runner.BoundCaller(caller: take caller,
-                        expires_at_ms: Some(expires_at_ms)), guard: None)
+                    let access = runner.LiveBinding(
+                        binding: runner.BoundCaller(
+                            caller: take caller,
+                            expires_at_ms: Some(expires_at_ms),
+                        ),
+                        guard: None,
+                    )
                     Some(Opened(reader: take reader, snapshot: take snap, access: take access))
                 } else {
                     None
@@ -785,8 +1034,12 @@ fn run_large_writer(take job: (Clock, Random, Receiver[Command], Sender[store.Bl
     }
 }
 
-fn large_download_route(req: std.http.Request, _scratch: Region, mut _body: std.http.Responder,
-    state: ServerState) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+fn large_download_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _body: std.http.Responder,
+    state: ServerState,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let Some(key) = std.http.capture(req, "key") else {
         return reply(400)
     }
@@ -796,25 +1049,56 @@ fn large_download_route(req: std.http.Request, _scratch: Region, mut _body: std.
     let cookie = result.unwrap(string.from_utf8(std.http.copy_bytes(raw)))
     let (to, from): (Sender[Option[Opened]], Receiver[Option[Opened]]) = channel.new(1)
     result.unwrap(channel.send(state.store, Open(take cookie, take to)))
-    let Some(Opened(reader: take reader, snapshot: take snap, access: take access)) = result.unwrap(
-        channel.receive(from)) else {
+    let Some(
+        Opened(reader: take reader, snapshot: take snap, access: take access),
+    ) = result.unwrap(channel.receive(from)) else {
         return reply(403)
     }
     let bounds = std.stream.Bounds(event_max: 16384, producer_bytes: 65536, producer_steps: 1000000)
-    http.serve(req, take reader, take snap, state.blobs, key, Some(b"large.bin"), bounds,
-        state.random, Bound(take access), state.reads)
+    http.serve(
+        req,
+        take reader,
+        take snap,
+        state.blobs,
+        key,
+        Some(b"large.bin"),
+        bounds,
+        state.random,
+        Bound(take access),
+        state.reads,
+    )
 }
 
 fn serve_large_http(take job: ListenerJob) waits {
     let (budget_log, _) = provide.stderr(bytes 0, None)
-    let ListenerJob(listener: take socket, clock, tasks, state: take state, stop: take stop) =
-        take job
+    let ListenerJob(
+        listener: take socket,
+        clock,
+        tasks,
+        state: take state,
+        stop: take stop,
+    ) = take job
     let mut routes: std.router.Builder[ServerState] = std.router.builder()
-    result.unwrap(std.router.add(mut routes, "POST", "/{key}",
-        http.upload_route(upload_route, LARGE_BODY_MAX)))
-    result.unwrap(std.router.add(mut routes, "GET", "/{key}", std.router.Route(
-        handler: large_download_route, body_max: None, upgrade_bytes: None,
-        stream_bytes: Some(262144), steps: None)))
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "POST",
+        "/{key}",
+        http.upload_route(upload_route, LARGE_BODY_MAX),
+    ))
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "GET",
+        "/{key}",
+        std.router.Route(
+            handler: large_download_route,
+            body_max: None,
+            upgrade_bytes: None,
+            stream_bytes: Some(262144),
+            steps: None,
+        ),
+    ))
     let mut cfg = std.http.defaults()
     cfg.sockets_max = 8
     cfg.conns_max = 4
@@ -828,11 +1112,25 @@ fn serve_large_http(take job: ListenerJob) waits {
     let mut sockets: List[Listener] = list.with_capacity(1)
     list.push(mut sockets, take socket)
     let make: scoped[view] fn() -> ServerState = fn() -> ServerState {
-        ServerState(blobs: clone(state.blobs), store: channel.sender(state.store),
-            reads: channel.sender(state.reads), random: state.random)
+        ServerState(
+            blobs: clone(state.blobs),
+            store: channel.sender(state.store),
+            reads: channel.sender(state.reads),
+            random: state.random,
+        )
     }
-    result.unwrap(std.http.serve_with_factory(take sockets, clock, tasks, budget_log, take cfg,
-        result.unwrap(std.router.build(take routes)), 4096, make, Some(take stop)))
+    result
+        .unwrap(std.http.serve_with_factory(
+        take sockets,
+        clock,
+        tasks,
+        budget_log,
+        take cfg,
+        result.unwrap(std.router.build(take routes)),
+        4096,
+        make,
+        Some(take stop),
+    ))
 }
 
 fn serve_large_reads(take work: (Receiver[http.ReadJob[String]], Tasks, u64)) -> u64 waits {
@@ -872,20 +1170,26 @@ fn expect_large_span(mut client: std.http_client.Connection, first: u64, end: u6
 fn expect_large_multipart(mut client: std.http_client.Connection) waits {
     let media = field(client, b"content-type")
     let prefix = b"multipart/byteranges; boundary="
-    if status(client) != 206 || list.len(media) <= list.len(prefix) || list.slice(media, 0,
-        list.len(prefix)) != prefix || list.len(field(client, b"content-range")) != 0 {
+    if status(client) != 206
+        || list.len(media) <= list.len(prefix)
+        || list.slice(media, 0, list.len(prefix)) != prefix
+        || list.len(field(client, b"content-range")) != 0 {
         fail("large multipart head")
     }
     let boundary = list.slice(media, list.len(prefix), list.len(media))
     let mut expected = std.http.copy_bytes(b"--")
     list.extend(mut expected, boundary)
-    list.extend(mut expected,
-        b"\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-100/552960\r\n\r\n")
+    list.extend(
+        mut expected,
+        b"\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-100/552960\r\n\r\n",
+    )
     list.extend(mut expected, block(0, 101))
     list.extend(mut expected, b"\r\n--")
     list.extend(mut expected, boundary)
-    list.extend(mut expected,
-        b"\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 534000-539000/552960\r\n\r\n")
+    list.extend(
+        mut expected,
+        b"\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 534000-539000/552960\r\n\r\n",
+    )
     list.extend(mut expected, block(534000, 5001))
     list.extend(mut expected, b"\r\n--")
     list.extend(mut expected, boundary)
@@ -900,48 +1204,99 @@ fn expect_large_multipart(mut client: std.http_client.Connection) waits {
 /// bug: chunk-crossing HTTP 206 range reads abort silently when bytes_per_worker
 /// is below 3 * chunk_size (e.g. 512 KiB worker budget with 262 KiB chunks).
 @test
-fn blob_http_chunk_crossing_range_within_512k_worker_budget(c: Clock, random: Random, tasks: Tasks,
-    net: Net) -> Result[(), ()] waits {
+fn blob_http_chunk_crossing_range_within_512k_worker_budget(
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+) -> Result[(), ()] waits {
     let (commands, incoming): (Sender[Command], Receiver[Command]) = channel.new(8)
-    let (ready, initialized): (Sender[store.Blobs[String]], Receiver[store.Blobs[String]]) =
-        channel.new(1)
-    let writer = task.spawn(tasks, bytes 67108864, (c, random, take incoming, take ready),
-        run_large_writer)
+    let (
+        ready,
+        initialized,
+    ): (Sender[store.Blobs[String]], Receiver[store.Blobs[String]]) = channel.new(1)
+    let writer = task.spawn(
+        tasks,
+        bytes 67108864,
+        (c, random, take incoming, take ready),
+        run_large_writer,
+    )
     let blobs = result.unwrap(channel.receive(initialized))
-    let (read, reads): (Sender[http.ReadJob[String]], Receiver[http.ReadJob[String]]) = channel.new(
-        2)
-    let reader = task.spawn(tasks, bytes 2097152, (take reads, tasks, WORKER_BUDGET_512K),
-        serve_large_reads)
+    let (
+        read,
+        reads,
+    ): (Sender[http.ReadJob[String]], Receiver[http.ReadJob[String]]) = channel.new(2)
+    let reader = task.spawn(
+        tasks,
+        bytes 2097152,
+        (take reads, tasks, WORKER_BUDGET_512K),
+        serve_large_reads,
+    )
     let (take listener, address) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
     let (stop, stopped): (Sender[u64], Receiver[u64]) = channel.new(1)
     let state = ServerState(blobs: take blobs, store: take commands, reads: take read, random)
-    let server = task.spawn(tasks, bytes 16777216,
-        ListenerJob(listener: take listener, clock: c, tasks, state: take state,
-        stop: take stopped), serve_large_http)
+    let server = task.spawn(
+        tasks,
+        bytes 16777216,
+        ListenerJob(
+            listener: take listener,
+            clock: c,
+            tasks,
+            state: take state,
+            stop: take stopped,
+        ),
+        serve_large_http,
+    )
     let mut upload = dial(net, c, address, "POST", "/large", TEST_COOKIE, None, Chunked)
     send_large_blob(mut upload, LARGE_BODY_MAX)
     result.unwrap(std.http_client.finish_request(mut upload, 0))
     expect_status(take upload, 201)
-    let mut cross_one = dial(net, c, address, "GET", "/large", TEST_COOKIE, Some(("Range",
-        "bytes=266000-270500")), Fixed(0))
+    let mut cross_one = dial(
+        net,
+        c,
+        address,
+        "GET",
+        "/large",
+        TEST_COOKIE,
+        Some(("Range", "bytes=266000-270500")),
+        Fixed(0),
+    )
     result.unwrap(std.http_client.finish_request(mut cross_one, LARGE_BODY_MAX + 4096))
-    if status(cross_one) != 206 || field(cross_one, b"content-length") != b"4501" || field(
-        cross_one, b"content-range") != b"bytes 266000-270500/552960" {
+    if status(cross_one) != 206
+        || field(cross_one, b"content-length") != b"4501"
+        || field(cross_one, b"content-range") != b"bytes 266000-270500/552960" {
         fail("chunk-crossing 206 head")
     }
     expect_large_span(mut cross_one, 266000, 270501)
     std.http_client.close(take cross_one)
-    let mut cross_two = dial(net, c, address, "GET", "/large", TEST_COOKIE, Some(("Range",
-        "bytes=260000-540000")), Fixed(0))
+    let mut cross_two = dial(
+        net,
+        c,
+        address,
+        "GET",
+        "/large",
+        TEST_COOKIE,
+        Some(("Range", "bytes=260000-540000")),
+        Fixed(0),
+    )
     result.unwrap(std.http_client.finish_request(mut cross_two, LARGE_BODY_MAX + 4096))
-    if status(cross_two) != 206 || field(cross_two, b"content-length") != b"280001" || field(
-        cross_two, b"content-range") != b"bytes 260000-540000/552960" {
+    if status(cross_two) != 206
+        || field(cross_two, b"content-length") != b"280001"
+        || field(cross_two, b"content-range") != b"bytes 260000-540000/552960" {
         fail("multi-chunk-crossing 206 head")
     }
     expect_large_span(mut cross_two, 260000, 540001)
     std.http_client.close(take cross_two)
-    let mut multi = dial(net, c, address, "GET", "/large", TEST_COOKIE, Some(("Range",
-        "bytes=0-100, 534000-539000")), Fixed(0))
+    let mut multi = dial(
+        net,
+        c,
+        address,
+        "GET",
+        "/large",
+        TEST_COOKIE,
+        Some(("Range", "bytes=0-100, 534000-539000")),
+        Fixed(0),
+    )
     result.unwrap(std.http_client.finish_request(mut multi, LARGE_BODY_MAX + 4096))
     expect_large_multipart(mut multi)
     std.http_client.close(take multi)
@@ -960,33 +1315,63 @@ fn blob_http_chunk_crossing_range_within_512k_worker_budget(c: Clock, random: Ra
 /// Exact floor proof: `min_worker_bytes(chunk)` is sufficient for both multi-chunk
 /// 206 range reads and full 200 downloads across chunk boundaries.
 @test
-fn blob_http_chunk_crossing_range_at_exact_min_worker_bytes_floor(c: Clock, random: Random,
-    tasks: Tasks, net: Net) -> Result[(), ()] waits {
+fn blob_http_chunk_crossing_range_at_exact_min_worker_bytes_floor(
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+) -> Result[(), ()] waits {
     let floor = option.unwrap(http.min_worker_bytes(LARGE_CHUNK))
     let (commands, incoming): (Sender[Command], Receiver[Command]) = channel.new(8)
-    let (ready, initialized): (Sender[store.Blobs[String]], Receiver[store.Blobs[String]]) =
-        channel.new(1)
-    let writer = task.spawn(tasks, bytes 67108864, (c, random, take incoming, take ready),
-        run_large_writer)
+    let (
+        ready,
+        initialized,
+    ): (Sender[store.Blobs[String]], Receiver[store.Blobs[String]]) = channel.new(1)
+    let writer = task.spawn(
+        tasks,
+        bytes 67108864,
+        (c, random, take incoming, take ready),
+        run_large_writer,
+    )
     let blobs = result.unwrap(channel.receive(initialized))
-    let (read, reads): (Sender[http.ReadJob[String]], Receiver[http.ReadJob[String]]) = channel.new(
-        2)
+    let (
+        read,
+        reads,
+    ): (Sender[http.ReadJob[String]], Receiver[http.ReadJob[String]]) = channel.new(2)
     let reader = task.spawn(tasks, bytes 2097152, (take reads, tasks, floor), serve_large_reads)
     let (take listener, address) = result.unwrap(host.listen(net, std.net.localhost(0), 8))
     let (stop, stopped): (Sender[u64], Receiver[u64]) = channel.new(1)
     let state = ServerState(blobs: take blobs, store: take commands, reads: take read, random)
-    let server = task.spawn(tasks, bytes 16777216,
-        ListenerJob(listener: take listener, clock: c, tasks, state: take state,
-        stop: take stopped), serve_large_http)
+    let server = task.spawn(
+        tasks,
+        bytes 16777216,
+        ListenerJob(
+            listener: take listener,
+            clock: c,
+            tasks,
+            state: take state,
+            stop: take stopped,
+        ),
+        serve_large_http,
+    )
     let mut upload = dial(net, c, address, "POST", "/exact", TEST_COOKIE, None, Chunked)
     send_large_blob(mut upload, LARGE_BODY_MAX)
     result.unwrap(std.http_client.finish_request(mut upload, 0))
     expect_status(take upload, 201)
-    let mut partial = dial(net, c, address, "GET", "/exact", TEST_COOKIE, Some(("Range",
-        "bytes=266000-540000")), Fixed(0))
+    let mut partial = dial(
+        net,
+        c,
+        address,
+        "GET",
+        "/exact",
+        TEST_COOKIE,
+        Some(("Range", "bytes=266000-540000")),
+        Fixed(0),
+    )
     result.unwrap(std.http_client.finish_request(mut partial, LARGE_BODY_MAX + 4096))
-    if status(partial) != 206 || field(partial, b"content-length") != b"274001" || field(partial,
-        b"content-range") != b"bytes 266000-540000/552960" {
+    if status(partial) != 206
+        || field(partial, b"content-length") != b"274001"
+        || field(partial, b"content-range") != b"bytes 266000-540000/552960" {
         fail("exact-floor 206 head")
     }
     expect_large_span(mut partial, 266000, 540001)
@@ -1017,8 +1402,10 @@ fn blob_serve_reads_rejects_below_floor_budget_upfront(tasks: Tasks) -> Result[(
     }
     let floor = option.unwrap(http.min_worker_bytes(LARGE_CHUNK))
     let floor_256k = option.unwrap(http.min_worker_bytes(262144))
-    if floor <= LARGE_CHUNK_U64 || floor >= WORKER_BUDGET_512K || floor_256k <= 262144 ||
-        floor_256k >= WORKER_BUDGET_512K {
+    if floor <= LARGE_CHUNK_U64
+        || floor >= WORKER_BUDGET_512K
+        || floor_256k <= 262144
+        || floor_256k >= WORKER_BUDGET_512K {
         fail("worker floor out of expected range")
     }
     let (_tx0, rx0): (Sender[http.ReadJob[String]], Receiver[http.ReadJob[String]]) = channel.new(1)
@@ -1026,23 +1413,23 @@ fn blob_serve_reads_rejects_below_floor_budget_upfront(tasks: Tasks) -> Result[(
         fail("zero chunk_bytes was not rejected upfront")
     }
     let (_tx1, rx1): (Sender[http.ReadJob[String]], Receiver[http.ReadJob[String]]) = channel.new(1)
-    if http.serve_reads(take rx1, tasks, 2, LARGE_CHUNK, 0) != Error(
-        WorkerBytesTooSmall(given: 0, minimum: floor)) {
+    if http.serve_reads(take rx1, tasks, 2, LARGE_CHUNK, 0)
+        != Error(WorkerBytesTooSmall(given: 0, minimum: floor)) {
         fail("zero bytes_per_worker was not rejected upfront")
     }
     let (_tx2, rx2): (Sender[http.ReadJob[String]], Receiver[http.ReadJob[String]]) = channel.new(1)
-    if http.serve_reads(take rx2, tasks, 2, LARGE_CHUNK, LARGE_CHUNK_U64) != Error(
-        WorkerBytesTooSmall(given: LARGE_CHUNK_U64, minimum: floor)) {
+    if http.serve_reads(take rx2, tasks, 2, LARGE_CHUNK, LARGE_CHUNK_U64)
+        != Error(WorkerBytesTooSmall(given: LARGE_CHUNK_U64, minimum: floor)) {
         fail("chunk-only bytes_per_worker without overhead was not rejected upfront")
     }
     let (_tx3, rx3): (Sender[http.ReadJob[String]], Receiver[http.ReadJob[String]]) = channel.new(1)
-    if http.serve_reads(take rx3, tasks, 2, LARGE_CHUNK, floor - 1) != Error(
-        WorkerBytesTooSmall(given: floor - 1, minimum: floor)) {
+    if http.serve_reads(take rx3, tasks, 2, LARGE_CHUNK, floor - 1)
+        != Error(WorkerBytesTooSmall(given: floor - 1, minimum: floor)) {
         fail("one-below-floor bytes_per_worker was not rejected upfront")
     }
     let (_tx4, rx4): (Sender[http.ReadJob[String]], Receiver[http.ReadJob[String]]) = channel.new(1)
-    if http.serve_reads(take rx4, tasks, 0, LARGE_CHUNK, floor - 1) != Error(
-        WorkerBytesTooSmall(given: floor - 1, minimum: floor)) {
+    if http.serve_reads(take rx4, tasks, 0, LARGE_CHUNK, floor - 1)
+        != Error(WorkerBytesTooSmall(given: floor - 1, minimum: floor)) {
         fail("zero-worker call must still reject below-floor budget upfront")
     }
     let (_tx5, rx5): (Sender[http.ReadJob[String]], Receiver[http.ReadJob[String]]) = channel.new(1)
@@ -1061,17 +1448,31 @@ type Mount: send {
 }
 
 fn serve_disk(take job: Mount) -> std.sim.fs.Fs waits {
-    let Mount(image: take saved, clock, ready: take ready, gates: take gates, counts: take counts) =
-        take job
+    let Mount(
+        image: take saved,
+        clock,
+        ready: take ready,
+        gates: take gates,
+        counts: take counts,
+    ) = take job
     let (d, port) = provide.dir(bytes 131072)
     let _ = channel.try_send(ready, d)
     drop(take ready)
     let mut image = take saved
     let mut plan = std.sim.world.plan(5)
-    let (tap, _taps): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) =
-        channel.new(64)
-    std.sim.fs.serve_tapped_gated(mut image, mut plan, clock, take port, take tap, take gates,
-        take counts)
+    let (
+        tap,
+        _taps,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(64)
+    std.sim.fs.serve_tapped_gated(
+        mut image,
+        mut plan,
+        clock,
+        take port,
+        take tap,
+        take gates,
+        take counts,
+    )
     take image
 }
 
@@ -1086,12 +1487,24 @@ type Disk {
 
 fn mount(tasks: Tasks, c: Clock, take image: std.sim.fs.Fs) -> Disk waits {
     let (ready, wait): (Sender[Dir], Receiver[Dir]) = channel.new(1)
-    let (gates, gated): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) =
-        channel.new(1)
-    let counts = latest.new(
-        arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
-    let server = task.spawn(tasks, bytes 16777216, Mount(image: take image, clock: c,
-        ready: take ready, gates: take gated, counts: latest.handle(counts)), serve_disk)
+    let (
+        gates,
+        gated,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
+    let counts = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    let server = task.spawn(
+        tasks,
+        bytes 16777216,
+        Mount(
+            image: take image,
+            clock: c,
+            ready: take ready,
+            gates: take gated,
+            counts: latest.handle(counts),
+        ),
+        serve_disk,
+    )
     let root = result.unwrap(channel.receive(wait))
     Disk(root: take root, server: take server, gates: take gates, counts: take counts)
 }
@@ -1161,8 +1574,9 @@ fn replace_all(text: Bytes, needle: Bytes, with: Bytes) -> Bytes {
     let width = list.len(needle)
     let mut at = 0u64
     while at < list.len(text) {
-        if width != 0 && at + width <= list.len(text) && list.slice(text, at, at + width) ==
-            needle {
+        if width != 0
+            && at + width <= list.len(text)
+            && list.slice(text, at, at + width) == needle {
             list.extend(mut out, with)
             at += width
         } else {
@@ -1184,9 +1598,18 @@ fn record(mut log: Bytes, take response: std.http_client.Connection) -> Bytes wa
     if list.len(media) > list.len(prefix) && list.slice(media, 0, list.len(prefix)) == prefix {
         boundary = std.http.copy_bytes(list.slice(media, list.len(prefix), list.len(media)))
     }
-    let names: List[Bytes] = [b"content-length", b"content-range", b"content-type", b"etag",
-        b"accept-ranges", b"content-disposition", b"x-content-type-options",
-        b"content-security-policy"]
+    let names: List[
+        Bytes,
+    ] = [
+        b"content-length",
+        b"content-range",
+        b"content-type",
+        b"etag",
+        b"accept-ranges",
+        b"content-disposition",
+        b"x-content-type-options",
+        b"content-security-policy",
+    ]
     for name in names {
         list.push(mut log, b'\n')
         list.extend(mut log, name)
@@ -1279,8 +1702,12 @@ fn expect_codes(got: List[u16], want: List[u16], what: String) {
 /// Oracles: the Memory twin's responses and Store logical bytes, and the hand
 /// statuses of each sequence.
 @test
-fn blob_http_tiered_cold_twin_matches_memory(c: Clock, random: Random, tasks: Tasks, net: Net) ->
-    Result[(), ()] waits {
+fn blob_http_tiered_cold_twin_matches_memory(
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+) -> Result[(), ()] waits {
     let writes: List[u16] = [201, 201, 201, 204, 404, 503, 403]
     let reads: List[u16] = [200, 206, 206, 206, 416, 304, 412, 200, 200, 404, 404, 404, 404]
     let mut memory_log: Bytes = list.new()
@@ -1326,15 +1753,23 @@ const SEED_BODY: u64 = 1029
 // writer's closing checkpoint. Returns the image, the
 // upload's status, whether the stop fired, the gated operations the upload
 // was served and, when nothing is armed, Store's logical bytes after sweep.
-fn cut_session(c: Clock, random: Random, tasks: Tasks, net: Net, take image: std.sim.fs.Fs,
-    arm: Option[u64]) -> (std.sim.fs.Fs, u16, bool, u64, u64) waits {
+fn cut_session(
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    take image: std.sim.fs.Fs,
+    arm: Option[u64],
+) -> (std.sim.fs.Fs, u16, bool, u64, u64) waits {
     let disk = mount(tasks, c, take image)
     let test = disk_server(c, random, tasks, net, disk)
     let (fired, stop): (Sender[bool], Receiver[bool]) = channel.new(1)
     let armed = latest.read(disk.counts).writes
     if let Some(k) = arm {
-        let _ = channel.try_send(disk.gates,
-            ArmStop(after: k, scope: WriteOrBarrier, fired: take fired))
+        let _ = channel.try_send(
+            disk.gates,
+            ArmStop(after: k, scope: WriteOrBarrier, fired: take fired),
+        )
     }
     let code = upload_status(net, c, test, "/cut", CUT_BODY)
     let served = int.saturating_sub(latest.read(disk.counts).writes, armed)
@@ -1371,8 +1806,12 @@ fn expect_whole(n: Net, c: Clock, test: TestServer, key: String, total: u64) -> 
 /// Oracles: the uploaded bytes, the logical bytes of the Store before the
 /// upload and after an uncut one, and a 201 meaning durable.
 @test
-fn blob_http_upload_power_cut_recovers(c: Clock, random: Random, tasks: Tasks, net: Net) -> Result[
-    (), ()] waits {
+fn blob_http_upload_power_cut_recovers(
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+) -> Result[(), ()] waits {
     let mut base = blank_disk(tasks, c)
     let seeding = mount(tasks, c, take base)
     let seeder = disk_server(c, random, tasks, net, seeding)
@@ -1391,8 +1830,13 @@ fn blob_http_upload_power_cut_recovers(c: Clock, random: Random, tasks: Tasks, n
     let mut orphaned = 0u64
     // The last cuts land after the 201, in the writer's closing checkpoint.
     for k in 0u64 .. n + 3 {
-        let (take image, answered, stopped, _, _) = cut_session(c, random, tasks, net, clone(base),
-            Some(k))
+        let (
+            take image,
+            answered,
+            stopped,
+            _,
+            _,
+        ) = cut_session(c, random, tasks, net, clone(base), Some(k))
         if !stopped {
             fail("a stop inside the upload's writes fires")
         }
@@ -1413,11 +1857,14 @@ fn blob_http_upload_power_cut_recovers(c: Clock, random: Random, tasks: Tasks, n
             lost += 1
         }
         let recovered = settle(test)
-        if recovered.logical != (if present {
-            after
-        } else {
-            before
-        }) {
+        if recovered.logical
+            != (
+                if present {
+                    after
+                } else {
+                    before
+                }
+            ) {
             fail("recovery left quota charged for staged chunks")
         }
         if !present && recovered.swept != 0 {

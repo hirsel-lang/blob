@@ -31,10 +31,15 @@ pub fn min_worker_bytes(chunk_bytes: u32) -> Option[u64] noalloc {
     int.checked_add(chunk, WORKER_OVERHEAD_BYTES)
 }
 
-fn read_chunk[K: send](job: ReadJob[K], chunk_index: u64) -> Result[Option[(Shared[Bytes], u64)],
-    ()] waits {
-    let Some(take read) = (store.blob_read(job.reader, job.snapshot, job.collection, job.info,
-        chunk_index) ?=> |_| ()) else {
+fn read_chunk[K: send](
+    job: ReadJob[K],
+    chunk_index: u64,
+) -> Result[Option[(Shared[Bytes], u64)], ()] waits {
+    let Some(
+        take read,
+    ) = (
+        store.blob_read(job.reader, job.snapshot, job.collection, job.info, chunk_index) ?=> |_| ()
+    ) else {
         return Ok(None)
     }
     let len = list.len(read)
@@ -46,8 +51,11 @@ fn read_chunk[K: send](job: ReadJob[K], chunk_index: u64) -> Result[Option[(Shar
 // chunks) and the stream writer still holds a slice of the prior chunk under
 // 2-credit pipelining, a refused `bound bytes` admission yields (CONC-10 poll)
 // until the writer drops that slice and refunds its backing to this worker.
-fn acquire_chunk[K: send](job: ReadJob[K], chunk_index: u64, need: u64) -> Result[Option[(Shared[
-    Bytes], u64)], ()] waits {
+fn acquire_chunk[K: send](
+    job: ReadJob[K],
+    chunk_index: u64,
+    need: u64,
+) -> Result[Option[(Shared[Bytes], u64)], ()] waits {
     if need > runtime.root_limit() {
         return Error(())
     }
@@ -64,8 +72,13 @@ fn acquire_chunk[K: send](job: ReadJob[K], chunk_index: u64, need: u64) -> Resul
 // copy: every reply lends a slice of that chunk, and the stream writer sends
 // from it. Moving to a new chunk or finishing the current chunk drops `held`
 // first so a worker never pins redundant chunks across chunk boundaries.
-fn read_span[K: send](job: ReadJob[K], mut held: Option[(u64, Shared[Bytes])], mut copied: u64,
-    offset: u64, length: u64) -> Result[std.stream.Slice, ()] waits {
+fn read_span[K: send](
+    job: ReadJob[K],
+    mut held: Option[(u64, Shared[Bytes])],
+    mut copied: u64,
+    offset: u64,
+    length: u64,
+) -> Result[std.stream.Slice, ()] waits {
     let Some(span) = store.blob_span(job.info, offset, length) else {
         return Error(())
     }
@@ -146,8 +159,13 @@ fn read_worker[K: send](take worker: Worker[K]) -> u64 waits {
 /// next chunk while the stream writer finishes sending the previous chunk.
 /// Returns the bytes its workers read from Store once the job queue closes and
 /// every transfer ends.
-pub fn serve_reads[K: send](take jobs: Receiver[ReadJob[K]], tasks: Tasks, workers: u64,
-    chunk_bytes: u32, bytes_per_worker: u64) -> Result[u64, ReadPoolError] waits {
+pub fn serve_reads[K: send](
+    take jobs: Receiver[ReadJob[K]],
+    tasks: Tasks,
+    workers: u64,
+    chunk_bytes: u32,
+    bytes_per_worker: u64,
+) -> Result[u64, ReadPoolError] waits {
     let Some(minimum) = min_worker_bytes(chunk_bytes) else {
         return Error(InvalidChunkBytes)
     }
@@ -203,8 +221,11 @@ fn tag(info: store.BlobInfo) -> Bytes {
     take quoted
 }
 
-fn refusal(status: u16, expiry: Option[u64], take guard: Option[std.stream_watch.Guard]) -> Result[
-    std.http.Outcome, std.http.HandlerError] {
+fn refusal(
+    status: u16,
+    expiry: Option[u64],
+    take guard: Option[std.stream_watch.Guard],
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     let mut reply = std.http.response(status, b"", false)?
     std.http.guard_read(mut reply, take guard, expiry)
     Ok(Reply(take reply))
@@ -212,15 +233,24 @@ fn refusal(status: u16, expiry: Option[u64], take guard: Option[std.stream_watch
 
 /// Serves the attached value at snapshot. Transfer work starts only for a
 /// body-bearing response and fails closed if the read queue is full.
-pub fn serve[K: send](req: std.http.Request, take reader: store.Reader,
-    take snapshot: store.Snapshot, collection: store.Blobs[K], key: K, take filename: Option[Bytes],
-    room: std.stream.Bounds, random: Random, take access: Access, jobs: Sender[ReadJob[K]]) ->
-    Result[std.http.Outcome, std.http.HandlerError] waits {
+pub fn serve[K: send](
+    req: std.http.Request,
+    take reader: store.Reader,
+    take snapshot: store.Snapshot,
+    collection: store.Blobs[K],
+    key: K,
+    take filename: Option[Bytes],
+    room: std.stream.Bounds,
+    random: Random,
+    take access: Access,
+    jobs: Sender[ReadJob[K]],
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let (expiry, take guard): (Option[u64], Option[std.stream_watch.Guard]) = match take access {
         Denied => return refusal(403, None, None),
         Public => (None, None),
-        Bound(runner.LiveBinding(binding, guard: take guard)) => (binding.expires_at_ms,
-            take guard),
+        Bound(
+            runner.LiveBinding(binding, guard: take guard),
+        ) => (binding.expires_at_ms, take guard),
     }
     let info = match store.blob_info(reader, snapshot, collection, key) {
         Ok(Some(take found)) => take found,
@@ -228,13 +258,31 @@ pub fn serve[K: send](req: std.http.Request, take reader: store.Reader,
         Error(_) => return refusal(503, expiry, take guard),
     }
     let (pull, pulls): (Sender[std.stream.Read], Receiver[std.stream.Read]) = channel.new(1)
-    let src = std.http_range.Source(size: info.size, etag: tag(info), filename: take filename,
-        pull: take pull)
-    let outcome = std.http_range.serve_source(req, take src, room, random, expiry, take guard,
-        None)?
+    let src = std.http_range.Source(
+        size: info.size,
+        etag: tag(info),
+        filename: take filename,
+        pull: take pull,
+    )
+    let outcome = std.http_range.serve_source(
+        req,
+        take src,
+        room,
+        random,
+        expiry,
+        take guard,
+        None,
+    )?
     if let Stream(_) = outcome {
-        let job: ReadJob[K] = ReadJob(reader: take reader, snapshot: take snapshot,
-            collection: clone(collection), info: take info, pulls: take pulls)
+        let job: ReadJob[
+            K,
+        ] = ReadJob(
+            reader: take reader,
+            snapshot: take snapshot,
+            collection: clone(collection),
+            info: take info,
+            pulls: take pulls,
+        )
         if let Error(_) = channel.try_send(jobs, take job) {
             return refusal(503, None, None)
         }
