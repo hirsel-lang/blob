@@ -120,7 +120,7 @@ fn open_writer(
             )?
             let blobs = store.bind_declaration(mut db, Migrate, declarations)?
             let (_, id) = store.blobs_identity(blobs)
-            store.set_residency(mut db, id, Tiered)?
+            store.set_residency(mut db, id, Tiered(compress: true))?
             Ok((take db, take blobs, store.VALUE_LIMIT + 1048576, true))
         },
     }

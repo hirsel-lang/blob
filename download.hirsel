@@ -1,3 +1,5 @@
+//! Authenticated HTTP upload and download routes for Store blob collections.
+
 /// The route's access decision. Bound uses both the expiry and release guard
 /// supplied by an authenticated binding. Denied reaches no Store rows.
 pub type Access: send = Denied | Public | Bound(runner.LiveBinding)
