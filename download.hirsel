@@ -217,7 +217,7 @@ pub fn serve_reads[K: send](
 fn tag(info: store.BlobInfo) -> Bytes {
     let mut quoted = std.http.copy_bytes(b"\"")
     let mut text = string.new()
-    std.hex.encode(mut text, info.digest)
+    string.push(mut text, "\(info.digest:x)")
     list.extend(mut quoted, string.as_bytes(text))
     list.push(mut quoted, b'"')
     take quoted
