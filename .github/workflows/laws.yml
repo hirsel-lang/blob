@@ -16,7 +16,11 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bc18c7becac5a04de9eb28b0ba5f44f36de7d43b
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
     with:
-      allow: '{".":"Dir,Clock,Random,Tasks"}'
-      checks: hirsel pack . --frozen -o "$RUNNER_TEMP/blob.hpkg"
+      tests: |
+        . --grant Fs --grant Clock --grant Random --grant Tasks --grant Net
+      required: |
+        hirsel.ai/blob@1/laws/blob_http_round_trip
+        hirsel.ai/blob@1/laws/blob_http_upload_power_cut_recovers
+      floors: '{". --grant Fs --grant Clock --grant Random --grant Tasks --grant Net": 10}'
