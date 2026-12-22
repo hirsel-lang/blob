@@ -909,6 +909,62 @@ fn blob_http_aborts_and_checks_authority(
     Ok(())
 }
 
+// d(n) = SHA-256(d(n-1) || SHA-256(chunk n)) from 32 zero bytes, over 512-byte
+// chunks of the test payload, computed with Python's hashlib.
+fn known_tags() -> List[(u64, String)] {
+    [
+        (0, "\"0000000000000000000000000000000000000000000000000000000000000000\""),
+        (511, "\"9ba885380100bc54687c22fb94a0a9824d63b359766448bb133ba8fe9ab6ae07\""),
+        (512, "\"07237a7c911a8d50286a01b23dc37294021bbac68b8620ef4bfdcb11837b7820\""),
+        (513, "\"be1d249719224da89462bd166dd094c12a01873c33dcb9eb745903a8f853d347\""),
+        (1024, "\"e699f36ac2355a10336123e7698f9d424048915c19967299ee3b1fbc6dbc7efc\""),
+        (49152, "\"5937d7812782d816baef03d4f66e20dc2404c08108aaf4081642b3910e0a9e4d\""),
+    ]
+}
+
+fn expect_known(n: Net, c: Clock, test: TestServer, total: u64, tag: String) waits {
+    let mut got = request(n, c, test, "GET", "/known", None)
+    if status(got) != 200 || field(got, b"etag") != string.as_bytes(tag) {
+        fail("\(total) bytes arrived with another ETag")
+    }
+    expect_span(mut got, 0, total)
+    std.http_client.close(take got)
+}
+
+/// bug: a short, exact or empty last chunk is dropped or stored twice, the ETag
+/// does not name the stored bytes, or an upload that fails while replacing a
+/// blob changes or removes the blob it would have replaced.
+/// Oracles: digests computed outside this package, and the uploaded bytes.
+@test
+fn blob_http_etag_names_the_bytes_and_failed_replacement_keeps_them(
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+) -> Result[(), ()] waits {
+    let test = start_server(c, random, tasks, net, InMemory)
+    for (total, tag) in known_tags() {
+        if upload_status(net, c, test, "/known", total) != 201 {
+            fail("\(total) bytes were refused")
+        }
+        expect_known(net, c, test, total, tag)
+        while let Ok(()) = channel.try_receive(test.appended) {}
+        let mut cut = dial(net, c, test.address, "POST", "/known", TEST_COOKIE, None, Chunked)
+        send_blob(mut cut, WIDTH + 12)
+        result.unwrap(channel.receive_until(test.appended, At(c, deadline(c))))
+        std.http_client.close(take cut)
+        expect_aborted(c, test)
+        expect_known(net, c, test, total, tag)
+        if upload_status(net, c, test, "/known", BODY_MAX + 1) != 413 {
+            fail("an upload over the limit was accepted")
+        }
+        expect_aborted(c, test)
+        expect_known(net, c, test, total, tag)
+    }
+    let _ = finish_server(take test)
+    Ok(())
+}
+
 fn serve_test_net(take job: (Clock, Served[NetOp], Tasks, Net)) waits {
     let (c, take port, tasks, network) = take job
     let cfg = std.sim.net.Config(queue_bytes: 2048, fragment_bytes: 512, latency_ns: 0)

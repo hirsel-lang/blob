@@ -21,6 +21,15 @@ jobs:
       tests: |
         . --grant Fs --grant Clock --grant Random --grant Tasks --grant Net
       required: |
+        hirsel.ai/blob@1/laws/blob_download_copies_each_store_chunk_once
+        hirsel.ai/blob@1/laws/blob_http_aborts_and_checks_authority
+        hirsel.ai/blob@1/laws/blob_http_chunk_crossing_range_at_exact_min_worker_bytes_floor
+        hirsel.ai/blob@1/laws/blob_http_chunk_crossing_range_within_512k_worker_budget
+        hirsel.ai/blob@1/laws/blob_http_etag_names_the_bytes_and_failed_replacement_keeps_them
+        hirsel.ai/blob@1/laws/blob_http_expiry_cuts_off_open_body
         hirsel.ai/blob@1/laws/blob_http_round_trip
+        hirsel.ai/blob@1/laws/blob_http_tiered_cold_twin_matches_memory
         hirsel.ai/blob@1/laws/blob_http_upload_power_cut_recovers
-      floors: '{". --grant Fs --grant Clock --grant Random --grant Tasks --grant Net": 10}'
+        hirsel.ai/blob@1/laws/blob_serve_reads_rejects_below_floor_budget_upfront
+        hirsel.ai/blob@1/laws/content_disposition_sanitizes_filename
+      floors: '{". --grant Fs --grant Clock --grant Random --grant Tasks --grant Net": 11}'
