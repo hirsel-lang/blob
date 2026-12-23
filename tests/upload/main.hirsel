@@ -88,7 +88,7 @@ fn open_store(
         result.unwrap(host.open_dir(dir, "store")),
         clock,
         random,
-        store.writer_opening(Directory, 2147483648, take settings),
+        store.writer_opening(Directory, 2147483648, settings),
     )?
     let blobs = store.bind_declaration(mut db, Migrate, declarations)?
     let (_, id) = store.blobs_identity(blobs)

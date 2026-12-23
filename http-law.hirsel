@@ -135,7 +135,7 @@ fn open_writer(
         OnDisk(take dir) => {
             let mut db = store.open(
                 tasks,
-                take dir,
+                dir,
                 clock,
                 random,
                 store.writer_opening(Directory, 2147483648, tiered_settings()),
@@ -1121,7 +1121,7 @@ fn run_large_writer(
                 let result_write: Result[
                     store.Outcome[http.Receipt, WriteError],
                     store.Error,
-                ] = store.run(mut db, None, take input, write_blob)
+                ] = store.run(mut db, None, input, write_blob)
                 let written: Result[http.Receipt, WriteError] = match take result_write {
                     Ok(Committed(store.Done(value: take receipt, ..))) => Ok(take receipt),
                     Ok(Aborted(rejected)) => Error(rejected.value),
