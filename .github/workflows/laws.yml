@@ -32,6 +32,10 @@ jobs:
         hirsel.ai/blob@1/laws/blob_http_round_trip
         hirsel.ai/blob@1/laws/blob_http_tiered_cold_twin_matches_memory
         hirsel.ai/blob@1/laws/blob_http_upload_power_cut_recovers
+        hirsel.ai/blob@1/laws/blob_raw_upload_and_erase_in_both_orders
+        hirsel.ai/blob@1/laws/blob_raw_upload_failures_leave_nothing
+        hirsel.ai/blob@1/laws/blob_raw_upload_into_a_full_store_leaves_nothing
+        hirsel.ai/blob@1/laws/blob_raw_upload_keeps_content_once_under_its_digest
         hirsel.ai/blob@1/laws/blob_serve_reads_rejects_below_floor_budget_upfront
         hirsel.ai/blob@1/laws/content_disposition_sanitizes_filename
-      floors: '{". --grant Fs --grant Clock --grant Random --grant Tasks --grant Net": 11}'
+      floors: '{". --grant Fs --grant Clock --grant Random --grant Tasks --grant Net": 15}'

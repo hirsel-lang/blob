@@ -19,27 +19,33 @@ pub fn upload_route[S: send](
 }
 
 /// Each operation belongs in its own writer transaction. A protected route
-/// can check authority before Begin and inside the transaction for Attach.
+/// can check authority before Begin and inside the transaction for Attach or
+/// Keep. Keep attaches each upload whose key holds nothing and abandons the
+/// others, so content already present stays in place.
 pub type Write[
     K,
 ]: codec + send =
     Begin
     | Append(store.BlobUpload, Bytes)
     | Attach(store.BlobUpload, K)
+    | Keep(List[(store.BlobUpload, K)])
     | Abort(store.BlobUpload)
 
 pub type Receipt: codec + send =
     Begun(store.BlobUpload)
     | Appended
     | Attached(store.BlobInfo)
+    | KeptAll(List[store.BlobInfo])
     | Aborted
 
 pub type UploadError[
     E,
 ] = Body(std.http.BodyError) | Writer(E) | Cleanup(E) | Buffer(Capacity) | WriterProtocol
 
-/// Applies one upload operation in the caller's transaction. An Attach and
-/// any handler writes made in that transaction commit or roll back together.
+/// Applies one upload operation in the caller's transaction. An Attach or Keep
+/// and any handler writes made in that transaction commit or roll back together.
+/// Record a reference to kept content in the same transaction as its Keep: the
+/// key holds the content there, whatever was erased before.
 pub fn apply[K: codec + send](
     mut tx: store.Tx,
     collection: store.Blobs[K],
@@ -52,11 +58,95 @@ pub fn apply[K: codec + send](
             Ok(Appended)
         },
         Attach(id, key) => Ok(Attached(store.blob_attach(mut tx, collection, key, id)?)),
+        Keep(take uploads) => {
+            let mut infos: List[store.BlobInfo] = list.with_capacity(list.len(uploads))
+            for take (id, take key) in take uploads {
+                let info = match store.blob_stat(tx, collection, key)? {
+                    Some(take present) => {
+                        let _ = store.blob_abort(mut tx, collection, id)?
+                        take present
+                    },
+                    None => store.blob_attach(mut tx, collection, key, id)?,
+                }
+                list.push(mut infos, take info)
+            }
+            Ok(KeptAll(take infos))
+        },
         Abort(id) => {
             let _ = store.blob_abort(mut tx, collection, id)?
             Ok(Aborted)
         },
     }
+}
+
+// Appends the body to a staged upload and returns its size.
+fn fill_staged[K: codec + send, E](
+    mut body: std.http.Responder,
+    mut chunk: Bytes,
+    id: store.BlobUpload,
+    mut digest: std.sha256.Sha256,
+    digested: bool,
+    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
+) -> Result[u64, UploadError[E]] waits {
+    let mut size: u64 = 0
+    loop {
+        let n = runner.http_fill_chunk(mut body, mut chunk) ?=> Body
+        if n == 0 {
+            return Ok(size)
+        }
+        if digested {
+            std.sha256.add(mut digest, chunk, 0, n)
+        }
+        size += n
+        append_chunk(chunk, id, write)?
+        if n < list.capacity(chunk) {
+            return Ok(size)
+        }
+    }
+}
+
+fn append_chunk[K: codec + send, E](
+    chunk: Bytes,
+    id: store.BlobUpload,
+    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
+) -> Result[(), UploadError[E]] waits {
+    let n = list.len(chunk)
+    let data = (
+        bound bytes ((n + 7) / 8 * 8) {
+            std.http.copy_bytes(chunk)
+        }
+    )
+        ?=> Buffer
+    let Appended = (write(Append(id, take data)) ?=> Writer) else {
+        return Error(WriterProtocol)
+    }
+    Ok(())
+}
+
+fn chunk_buffer[K](collection: store.Blobs[K]) -> Result[Bytes, Capacity] {
+    let width: u64 = int.widen(store.blob_limits(collection).chunk)
+    bound bytes ((width + 7) / 8 * 8) {
+        list.with_capacity(width)
+    }
+}
+
+fn begin[K: codec + send, E](
+    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
+) -> Result[store.BlobUpload, UploadError[E]] waits {
+    let Begun(id) = (write(Begin) ?=> Writer) else {
+        return Error(WriterProtocol)
+    }
+    Ok(id)
+}
+
+fn abandon[K: codec + send, E](
+    id: store.BlobUpload,
+    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
+) -> Result[(), UploadError[E]] waits {
+    let Aborted = (write(Abort(id)) ?=> Cleanup) else {
+        return Error(WriterProtocol)
+    }
+    Ok(())
 }
 
 fn upload_staged[K: codec + send, E](
@@ -66,24 +156,8 @@ fn upload_staged[K: codec + send, E](
     take key: K,
     write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
 ) -> Result[store.BlobInfo, UploadError[E]] waits {
-    loop {
-        let n = runner.http_fill_chunk(mut body, mut chunk) ?=> Body
-        if n == 0 {
-            break
-        }
-        let data = (
-            bound bytes ((n + 7) / 8 * 8) {
-                std.http.copy_bytes(chunk)
-            }
-        )
-            ?=> Buffer
-        let Appended = (write(Append(id, take data)) ?=> Writer) else {
-            return Error(WriterProtocol)
-        }
-        if n < list.capacity(chunk) {
-            break
-        }
-    }
+    let mut unused = std.sha256.start()
+    let _ = fill_staged(mut body, mut chunk, id, mut unused, false, write)?
     let Attached(take info) = (write(Attach(id, take key)) ?=> Writer) else {
         return Error(WriterProtocol)
     }
@@ -100,21 +174,54 @@ pub fn upload[K: codec + send, E](
     take key: K,
     write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
 ) -> Result[store.BlobInfo, UploadError[E]] waits {
-    let width: u64 = int.widen(store.blob_limits(collection).chunk)
-    let mut chunk: Bytes = (
-        bound bytes ((width + 7) / 8 * 8) {
-            list.with_capacity(width)
-        }
-    )
-        ?=> Buffer
-    let Begun(id) = (write(Begin) ?=> Writer) else {
-        return Error(WriterProtocol)
-    }
+    let mut chunk = chunk_buffer(collection) ?=> Buffer
+    let id = begin(write)?
     let outcome = upload_staged(mut body, mut chunk, id, take key, write)
     if let Error(_) = outcome {
-        let Aborted = (write(Abort(id)) ?=> Cleanup) else {
-            return Error(WriterProtocol)
-        }
+        abandon(id, write)?
+    }
+    take outcome
+}
+
+/// Content a request keeps, and its size in bytes.
+pub type Kept[K]: send {
+    key: K,
+    size: u64
+}
+
+fn raw_staged[K: codec + send, E](
+    mut body: std.http.Responder,
+    mut chunk: Bytes,
+    id: store.BlobUpload,
+    key: fn(Inline[u8, 32]) -> K,
+    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
+) -> Result[Kept[K], UploadError[E]] waits {
+    let mut digest = std.sha256.start()
+    let size = fill_staged(mut body, mut chunk, id, mut digest, true, write)?
+    let sum = std.sha256.finish(digest)
+    let KeptAll(infos) = (write(Keep([(id, key(sum))])) ?=> Writer) else {
+        return Error(WriterProtocol)
+    }
+    if list.len(infos) != 1 {
+        return Error(WriterProtocol)
+    }
+    Ok(Kept(key: key(sum), size))
+}
+
+/// Stages the whole body, then keeps it under `key` of the SHA-256 of its
+/// bytes. `key` must give different digests different keys. Content already
+/// present stays, and the new copy is abandoned. Errors abort as in `upload`.
+pub fn upload_raw[K: codec + send, E](
+    mut body: std.http.Responder,
+    collection: store.Blobs[K],
+    key: fn(Inline[u8, 32]) -> K,
+    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
+) -> Result[Kept[K], UploadError[E]] waits {
+    let mut chunk = chunk_buffer(collection) ?=> Buffer
+    let id = begin(write)?
+    let outcome = raw_staged(mut body, mut chunk, id, key, write)
+    if let Error(_) = outcome {
+        abandon(id, write)?
     }
     take outcome
 }

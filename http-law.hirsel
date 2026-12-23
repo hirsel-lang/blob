@@ -16,6 +16,18 @@ const BODY_MAX: u64 = 49152
 // streamed reads so the route laws can drive expiry through the real HTTP entry.
 const TEST_COOKIE: String = "blob-test-writer"
 
+// SHA-256 of the first 0, 512, 1024, 1029 and 1536 bytes of `payload_byte`,
+// from another implementation.
+const EMPTY_CONTENT: String = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+const REFUSED_CONTENT: String = "c1f09e258a6ef2531325a1aae79b0d424904f0357068a53862b63d2b90f3d1e3"
+
+const PAIR_CONTENT: String = "bf41757369abb5ef2cde97e5e2eb51cb67bc0b192363b8d7b6a01d8377fb00a9"
+
+const TAIL_CONTENT: String = "f1c69a14c6841832c5dc47b94bfae7396138d4ea0588ba01554a5659a293d3d2"
+
+const TRIPLE_CONTENT: String = "6c8c9ff6a32aa4a03095b22eb764ec0240632561531546e77ae62698bfd85127"
+
 fn declarations(mut schema: store.Declare) -> Result[store.Blobs[String], store.Error] {
     store.declare_blobs(
         mut schema,
@@ -50,6 +62,14 @@ fn write_blob(mut tx: store.Tx, input: WriteInput) -> Result[http.Receipt, Write
                 return Error(Forbidden)
             }
         },
+        Keep(items) => {
+            authorize_write(tx, input)?
+            for (_, key) in items {
+                if key == REFUSED_CONTENT {
+                    return Error(Forbidden)
+                }
+            }
+        },
         _ => (),
     }
     Ok(http.apply(mut tx, input.blobs, clone(input.operation)) ?=> |_| StoreFailure)
@@ -78,7 +98,9 @@ type Command: send =
 // Where the writer keeps its Store: in memory, or as a Directory Store under
 // std.sim.fs whose blob collection is Tiered, so a reopened Store reads every
 // chunk cold from its packs.
-type Backing: send = InMemory | OnDisk(Dir)
+type Backing: send = InMemory(u64) | OnDisk(Dir)
+
+const ROOMY: u64 = 67108864
 
 const STEPS: u64 = 100000000
 
@@ -101,11 +123,11 @@ fn open_writer(
     take backing: Backing,
 ) -> Result[(store.Db, store.Blobs[String], u64, bool), store.Error] waits {
     match take backing {
-        InMemory => {
+        InMemory(limit) => {
             let mut db = store.memory(
                 clock,
                 random,
-                store.writer_opening(Memory, 67108864, store.default_settings()),
+                store.writer_opening(Memory, limit, store.default_settings()),
             )?
             let blobs = store.bind_declaration(mut db, Migrate, declarations)?
             Ok((take db, take blobs, 0, false))
@@ -358,6 +380,38 @@ fn upload_route(
     }
 }
 
+fn raw_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut body: std.http.Responder,
+    state: ServerState,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(raw) = std.http.field(req, b"authorization") else {
+        return reply(401)
+    }
+    let cookie = result.unwrap(string.from_utf8(std.http.copy_bytes(raw)))
+    let dispatch = scoped fn(
+        take operation: http.Write[String],
+    ) -> Result[http.Receipt, WriteError] waits {
+        let (
+            to,
+            from,
+        ): (
+            Sender[Result[http.Receipt, WriteError]],
+            Receiver[Result[http.Receipt, WriteError]],
+        ) = channel.new(1)
+        channel.send(state.store, Save(string.from(cookie), take operation, take to))
+            ?=> |_| StoreFailure
+        (channel.receive(from) ?=> |_| StoreFailure)
+    }
+    match http.upload_raw(mut body, state.blobs, std.sha256.hex_of, dispatch) {
+        Ok(_) => reply(201),
+        Error(Body(e)) => reply(e.status),
+        Error(Writer(Forbidden)) => reply(403),
+        Error(_) => reply(503),
+    }
+}
+
 fn download_route(
     req: std.http.Request,
     _scratch: Region,
@@ -452,6 +506,13 @@ fn serve_http(take job: ListenerJob) waits {
     result
         .unwrap(std.router.add(
         mut routes,
+        "POST",
+        "/raw/content",
+        http.upload_route(raw_route, BODY_MAX),
+    ))
+    result
+        .unwrap(std.router.add(
+        mut routes,
         "GET",
         "/{key}",
         std.router.Route(
@@ -542,7 +603,7 @@ fn start_server(
     let (progress, appended): (Sender[()], Receiver[()]) = channel.new(1)
     // A Tiered Directory Store also funds its cache, pager and reader pins.
     let writer_bytes = match backing {
-        InMemory => 50331648u64,
+        InMemory(_) => 50331648u64,
         OnDisk(_) => 134217728,
     }
     let writer = task.spawn(
@@ -764,7 +825,7 @@ fn expect_multipart(mut client: std.http_client.Connection) waits {
 
 @test
 fn blob_http_round_trip(c: Clock, random: Random, tasks: Tasks, net: Net) -> Result[(), ()] waits {
-    let test = start_server(c, random, tasks, net, InMemory)
+    let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     let mut upload = dial(net, c, test.address, "POST", "/data", TEST_COOKIE, None, Chunked)
     send_blob(mut upload, WIDTH + 17)
     result.unwrap(channel.receive_until(test.appended, At(c, deadline(c))))
@@ -832,7 +893,7 @@ fn blob_download_copies_each_store_chunk_once(
     tasks: Tasks,
     net: Net,
 ) -> Result[(), ()] waits {
-    let test = start_server(c, random, tasks, net, InMemory)
+    let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     let mut upload = dial(net, c, test.address, "POST", "/whole", TEST_COOKIE, None, Chunked)
     send_blob(mut upload, BODY_MAX)
     result.unwrap(std.http_client.finish_request(mut upload, 0))
@@ -856,7 +917,7 @@ fn blob_http_aborts_and_checks_authority(
     tasks: Tasks,
     net: Net,
 ) -> Result[(), ()] waits {
-    let test = start_server(c, random, tasks, net, InMemory)
+    let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     let mut denied = dial(net, c, test.address, "POST", "/denied", "invalid", None, Fixed(0))
     result.unwrap(std.http_client.finish_request(mut denied, 0))
     expect_status(take denied, 403)
@@ -942,7 +1003,7 @@ fn blob_http_etag_names_the_bytes_and_failed_replacement_keeps_them(
     tasks: Tasks,
     net: Net,
 ) -> Result[(), ()] waits {
-    let test = start_server(c, random, tasks, net, InMemory)
+    let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     for (total, tag) in known_tags() {
         if upload_status(net, c, test, "/known", total) != 201 {
             fail("\(total) bytes were refused")
@@ -978,7 +1039,7 @@ fn blob_http_expiry_cuts_off_open_body(random: Random, tasks: Tasks) -> Result[(
     let mut manual = take initial
     let (net, take port) = provide.net(bytes 65536)
     let net_task = task.spawn(tasks, bytes 4194304, (c, take port, tasks, net), serve_test_net)
-    let test = start_server(c, random, tasks, net, InMemory)
+    let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     let mut upload = dial(net, c, test.address, "POST", "/expiring", TEST_COOKIE, None, Chunked)
     send_blob(mut upload, BODY_MAX)
     result.unwrap(std.http_client.finish_request(mut upload, 0))
@@ -1769,7 +1830,7 @@ fn blob_http_tiered_cold_twin_matches_memory(
     let writes: List[u16] = [201, 201, 201, 204, 404, 503, 403]
     let reads: List[u16] = [200, 206, 206, 206, 416, 304, 412, 200, 200, 404, 404, 404, 404]
     let mut memory_log: Bytes = list.new()
-    let memory = start_server(c, random, tasks, net, InMemory)
+    let memory = start_server(c, random, tasks, net, InMemory(ROOMY))
     expect_codes(twin_writes(net, c, memory), writes, "Memory write statuses")
     expect_codes(twin_reads(net, c, memory, mut memory_log), reads, "Memory read statuses")
     let memory_settled = settle(memory)
@@ -1940,5 +2001,140 @@ fn blob_http_upload_power_cut_recovers(
     if lost == 0 || kept == 0 || orphaned == 0 {
         fail("no cut rolled the upload back, kept it, or left staged chunks to reclaim")
     }
+    Ok(())
+}
+
+fn content_path(digest: String) -> String {
+    let mut path = string.from("/")
+    string.push(mut path, digest)
+    take path
+}
+
+@test
+fn blob_raw_upload_keeps_content_once_under_its_digest(
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+) -> Result[(), ()] waits {
+    let test = start_server(c, random, tasks, net, InMemory(ROOMY))
+    let rows = [(EMPTY_CONTENT, 0u64), (TAIL_CONTENT, 1029u64), (TRIPLE_CONTENT, 3 * WIDTH)]
+    for (digest, total) in rows {
+        assert(!expect_whole(net, c, test, content_path(digest), total))
+        assert(upload_status(net, c, test, "/raw/content", total) == 201)
+        assert(expect_whole(net, c, test, content_path(digest), total))
+        let once = settle(test)
+        assert(upload_status(net, c, test, "/raw/content", total) == 201)
+        let again = settle(test)
+        assert(again.swept != 0 && again.logical == once.logical)
+        assert(expect_whole(net, c, test, content_path(digest), total))
+    }
+    let _ = finish_server(take test)
+    Ok(())
+}
+
+// The second request has staged all its bytes while the content is still there.
+// Erased before its closing transaction, the content comes from its own copy.
+// Erased afterwards, the erase sees and removes it.
+@test
+fn blob_raw_upload_and_erase_in_both_orders(
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+) -> Result[(), ()] waits {
+    let test = start_server(c, random, tasks, net, InMemory(ROOMY))
+    let path = content_path(PAIR_CONTENT)
+    // The first upload also creates the collection's own row.
+    assert(upload_status(net, c, test, "/first", 1) == 201)
+    let empty = settle(test).logical
+    for erase_first in [true, false] {
+        assert(upload_status(net, c, test, "/raw/content", 2 * WIDTH) == 201)
+        while let Ok(()) = channel.try_receive(test.appended) {}
+        let mut second = dial(
+            net,
+            c,
+            test.address,
+            "POST",
+            "/raw/content",
+            TEST_COOKIE,
+            None,
+            Chunked,
+        )
+        for at in [0u64, WIDTH] {
+            result.unwrap(std.http_client.write(mut second, block(at, WIDTH)))
+            result.unwrap(channel.receive_until(test.appended, At(c, deadline(c))))
+        }
+        if erase_first {
+            expect_status(request(net, c, test, "DELETE", path, None), 204)
+        }
+        result.unwrap(std.http_client.finish_request(mut second, 0))
+        expect_status(take second, 201)
+        assert(expect_whole(net, c, test, path, 2 * WIDTH))
+        expect_status(request(net, c, test, "DELETE", path, None), 204)
+        assert(!expect_whole(net, c, test, path, 2 * WIDTH))
+        assert(settle(test).logical == empty)
+    }
+    let _ = finish_server(take test)
+    Ok(())
+}
+
+@test
+fn blob_raw_upload_failures_leave_nothing(
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+) -> Result[(), ()] waits {
+    let test = start_server(c, random, tasks, net, InMemory(ROOMY))
+    // The first upload also creates the collection's own row.
+    assert(upload_status(net, c, test, "/first", 1) == 201)
+    let empty = settle(test).logical
+    assert(upload_status(net, c, test, "/raw/content", BODY_MAX + 1) == 413)
+    expect_aborted(c, test)
+    assert(upload_status(net, c, test, "/raw/content", WIDTH) == 403)
+    expect_aborted(c, test)
+    while let Ok(()) = channel.try_receive(test.appended) {}
+    let mut cut = dial(net, c, test.address, "POST", "/raw/content", TEST_COOKIE, None, Chunked)
+    send_blob(mut cut, 2 * WIDTH)
+    result.unwrap(channel.receive_until(test.appended, At(c, deadline(c))))
+    std.http_client.close(take cut)
+    expect_aborted(c, test)
+    assert(settle(test).logical == empty)
+    assert(!expect_whole(net, c, test, content_path(PAIR_CONTENT), 2 * WIDTH))
+    let _ = finish_server(take test)
+    Ok(())
+}
+
+// Fills the Store until it has no room left for one more body.
+@test
+fn blob_raw_upload_into_a_full_store_leaves_nothing(
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+) -> Result[(), ()] waits {
+    let test = start_server(c, random, tasks, net, InMemory(4194304))
+    let mut stored = 0u64
+    let mut before = 0u64
+    loop {
+        before = settle(test).logical
+        let mut key = string.from("/fill-")
+        string.push_uint(mut key, stored, 10, 0, '0')
+        let code = upload_status(net, c, test, key, BODY_MAX)
+        if code != 201 {
+            assert(code == 503)
+            expect_aborted(c, test)
+            break
+        }
+        stored += 1
+    }
+    assert(stored != 0)
+    assert(settle(test).logical == before)
+    assert(upload_status(net, c, test, "/raw/content", BODY_MAX) == 503)
+    expect_aborted(c, test)
+    assert(settle(test).logical == before)
+    assert(expect_whole(net, c, test, "/fill-0", BODY_MAX))
+    let _ = finish_server(take test)
     Ok(())
 }

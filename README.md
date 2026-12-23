@@ -20,6 +20,27 @@ own staging ID after an authorization failure or expiry. A failed abort
 is reported to the caller. Store aging and sweep handle reclamation of
 abandoned data, including cleanup after process loss.
 
+### Raw uploads
+
+`upload_raw` keeps a request body under its own SHA-256 digest. Give it the
+collection, a function from the 32 digest bytes to a key, and a writer. The
+writer receives `Append` for each chunk and one `Keep` at the end. It returns
+`Kept { key, size }`.
+
+`Keep` attaches the content, or drops the new copy when the key already
+exists. `apply` checks that inside the transaction it runs in. Write the
+record that refers to the content in that same transaction: a concurrent
+delete then either comes first, and the new copy is attached, or comes after
+and sees your record. Check for remaining references in the transaction that
+deletes content.
+
+Nothing is visible before `Keep` commits. A lost connection, a full Store, a
+body over its limit or a refusal by the writer aborts the staged copy. When
+the process dies or the handler is cancelled, Store's sweep reclaims it.
+
+The package never reads a client's file name. If you store one, treat it as
+text to show and never as a path.
+
 ## Downloads
 
 Authorize the key before serving it. Supply `Bound` with the request's
