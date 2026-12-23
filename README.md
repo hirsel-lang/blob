@@ -1,7 +1,7 @@
 # Store Blob HTTP routes
 
 `hirsel.ai/blob@1` provides HTTP routes for `store.Blobs[K]` collections.
-It requires Hirsel 0.4.4 or newer.
+It requires Hirsel 0.5.1 or newer.
 
 ## Uploads
 
