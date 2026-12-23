@@ -24,6 +24,8 @@ jobs:
         . --grant Fs --grant Clock --grant Random --grant Tasks --grant Net
       required: |
         hirsel.ai/blob@1/laws/blob_download_copies_each_store_chunk_once
+        hirsel.ai/blob@1/laws/blob_form_upload_failures_leave_nothing
+        hirsel.ai/blob@1/laws/blob_form_upload_returns_fields_and_keeps_files
         hirsel.ai/blob@1/laws/blob_http_aborts_and_checks_authority
         hirsel.ai/blob@1/laws/blob_http_chunk_crossing_range_at_exact_min_worker_bytes_floor
         hirsel.ai/blob@1/laws/blob_http_chunk_crossing_range_within_512k_worker_budget
@@ -38,4 +40,4 @@ jobs:
         hirsel.ai/blob@1/laws/blob_raw_upload_keeps_content_once_under_its_digest
         hirsel.ai/blob@1/laws/blob_serve_reads_rejects_below_floor_budget_upfront
         hirsel.ai/blob@1/laws/content_disposition_sanitizes_filename
-      floors: '{". --grant Fs --grant Clock --grant Random --grant Tasks --grant Net": 15}'
+      floors: '{". --grant Fs --grant Clock --grant Random --grant Tasks --grant Net": 17}'

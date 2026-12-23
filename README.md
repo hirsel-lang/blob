@@ -53,8 +53,32 @@ makes a checkpoint about every 64 MiB.
 server: a small file system that runs full, server processes killed around an
 upload, and one upload of any size for measuring.
 
-The package never reads a client's file name. If you store one, treat it as
-text to show and never as a path.
+### Forms
+
+`upload_form` reads a `multipart/form-data` body. It stages each file while
+it arrives and returns the plain fields and the kept files in form order.
+One `Keep` after the closing delimiter makes all files visible, or none. A
+form without files still sends an empty `Keep`. Any error aborts every
+staged upload.
+
+A part with a `filename` parameter is a file. `FormCaps` bounds the form:
+
+| Limit | Applies to | Counts |
+|---|---|---|
+| `wire.total` | whole form | request body bytes |
+| `wire.parts` | whole form | parts |
+| `wire.headers` | each part | its header block |
+| `wire.part` | each part | its content |
+| `files` | whole form | files |
+| `file_total` | whole form | content bytes of all files |
+| `fields` | whole form | plain fields |
+| `field_bytes` | each field | its value |
+| `held` | whole form | all names, values, file names and media types, and `FORM_ROW` for each field and file |
+
+`upload_form` also needs memory for two Store chunks and one header block.
+
+A client's file name and media type are data. Show them, but never build a
+path or a key from them.
 
 ## Downloads
 

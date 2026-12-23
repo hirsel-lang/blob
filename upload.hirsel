@@ -40,7 +40,14 @@ pub type Receipt: codec + send =
 
 pub type UploadError[
     E,
-] = Body(std.http.BodyError) | Writer(E) | Cleanup(E) | Buffer(Capacity) | WriterProtocol
+] =
+    Body(std.http.BodyError)
+    | Malformed(std.http.MultipartError)
+    | OverLimit(FormLimit)
+    | Writer(E)
+    | Cleanup(E)
+    | Buffer(Capacity)
+    | WriterProtocol
 
 /// Applies one upload operation in the caller's transaction. An Attach or Keep
 /// and any handler writes made in that transaction commit or roll back together.
@@ -224,4 +231,279 @@ pub fn upload_raw[K: codec + send, E](
         abandon(id, write)?
     }
     take outcome
+}
+
+/// Limits of one form upload. Those in `wire` bound what the decoder accepts:
+/// `total` is the whole request body, `headers` one part's header block,
+/// `part` the bytes of one part, field or file, and `parts` the parts of the
+/// whole form. The others are:
+/// - `files`: the number of files in the whole form.
+/// - `file_total`: the bytes of all files in the whole form together.
+/// - `fields`: the number of plain fields in the whole form.
+/// - `field_bytes`: the bytes of one field's value.
+/// - `held`: everything the returned form holds in memory, for the whole form.
+///   It counts the bytes of field names, values, file names and media types,
+///   and FORM_ROW for each field and each file.
+pub type FormCaps {
+    wire: std.http.MultipartLimits,
+    files: u64,
+    file_total: u64,
+    fields: u64,
+    field_bytes: u64,
+    held: u64
+}
+
+/// What each field and each file counts against `held` beyond its own bytes.
+pub const FORM_ROW: u64 = 512
+
+/// The limit of FormCaps that a form went over.
+pub type FormLimit: key = FormFiles | FormFileTotal | FormFields | FormFieldBytes | FormHeld
+
+/// One file of a form. `filename` is what the client sent, or None when that
+/// was empty. It is text to show: never make a path or a key from it. `media`
+/// is the part's Content-Type value, which the client also chooses.
+pub type FormFile[K]: send {
+    field: Bytes,
+    filename: Option[Bytes],
+    media: Option[Bytes],
+    kept: Kept[K]
+}
+
+/// Fields and files, each in the order the form gave them.
+pub type Form[K]: send {
+    fields: List[(Bytes, Bytes)],
+    files: List[FormFile[K]]
+}
+
+type StagedFile {
+    id: store.BlobUpload,
+    field: Bytes,
+    filename: Option[Bytes],
+    media: Option[Bytes],
+    size: u64,
+    digest: std.sha256.Sha256
+}
+
+type Draft {
+    fields: List[(Bytes, Bytes)],
+    files: List[StagedFile],
+    in_file: bool,
+    held: u64,
+    file_total: u64,
+    pending: Bytes
+}
+
+fn hold(mut draft: Draft, caps: FormCaps, n: u64) -> Result[(), FormLimit] {
+    if n > caps.held - draft.held {
+        return Error(FormHeld)
+    }
+    draft.held += n
+    Ok(())
+}
+
+fn start_part[K: codec + send, E](
+    mut draft: Draft,
+    part: std.http.MultipartPart,
+    caps: FormCaps,
+    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
+) -> Result[(), UploadError[E]] waits {
+    hold(mut draft, caps, FORM_ROW) ?=> OverLimit
+    hold(mut draft, caps, list.len(part.name)) ?=> OverLimit
+    let Some(filename) = view part.filename else {
+        if list.len(draft.fields) == caps.fields {
+            return Error(OverLimit(FormFields))
+        }
+        draft.in_file = false
+        list.push(mut draft.fields, (std.http.copy_bytes(part.name), list.new()))
+        return Ok(())
+    }
+    if list.len(draft.files) == caps.files {
+        return Error(OverLimit(FormFiles))
+    }
+    hold(mut draft, caps, list.len(filename)) ?=> OverLimit
+    let mut media: Option[Bytes] = None
+    for (name, value) in part.headers {
+        if std.http1.equal_ascii(name, b"content-type") {
+            if let Some(_) = media {
+                return Error(Malformed(InvalidPartHeaders))
+            }
+            hold(mut draft, caps, list.len(value)) ?=> OverLimit
+            media = Some(std.http.copy_bytes(value))
+        }
+    }
+    let id = begin(write)?
+    draft.in_file = true
+    list.push(
+        mut draft.files,
+        StagedFile(
+            id,
+            field: std.http.copy_bytes(part.name),
+            filename: if list.len(filename) == 0 {
+                None
+            } else {
+                Some(std.http.copy_bytes(filename))
+            },
+            media: take media,
+            size: 0,
+            digest: std.sha256.start(),
+        ),
+    )
+    Ok(())
+}
+
+fn part_data[K: codec + send, E](
+    mut draft: Draft,
+    data: Bytes,
+    caps: FormCaps,
+    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
+) -> Result[(), UploadError[E]] waits {
+    let n = list.len(data)
+    if !draft.in_file {
+        let last = list.len(draft.fields) - 1
+        if n > caps.field_bytes - list.len(draft.fields[last].1) {
+            return Error(OverLimit(FormFieldBytes))
+        }
+        hold(mut draft, caps, n) ?=> OverLimit
+        list.append(mut draft.fields[last].1, data)
+        return Ok(())
+    }
+    if n > caps.file_total - draft.file_total {
+        return Error(OverLimit(FormFileTotal))
+    }
+    draft.file_total += n
+    let last = list.len(draft.files) - 1
+    std.sha256.add(mut draft.files[last].digest, data, 0, n)
+    draft.files[last].size += n
+    // Store takes full chunks until the last one.
+    let mut at = 0u64
+    while at < n {
+        let room = list.capacity(draft.pending) - list.len(draft.pending)
+        let end = if n - at < room {
+            n
+        } else {
+            at + room
+        }
+        list.append(mut draft.pending, list.slice(data, at, end))
+        at = end
+        if list.len(draft.pending) == list.capacity(draft.pending) {
+            append_chunk(draft.pending, draft.files[last].id, write)?
+            list.clear(mut draft.pending)
+        }
+    }
+    Ok(())
+}
+
+fn end_part[K: codec + send, E](
+    mut draft: Draft,
+    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
+) -> Result[(), UploadError[E]] waits {
+    if draft.in_file && list.len(draft.pending) != 0 {
+        append_chunk(draft.pending, draft.files[list.len(draft.files) - 1].id, write)?
+        list.clear(mut draft.pending)
+    }
+    Ok(())
+}
+
+fn form_fault[E](take e: std.http.MultipartFeedError[UploadError[E]]) -> UploadError[E] {
+    match take e {
+        Form(fault) => Malformed(fault),
+        Sink(take inner) => take inner,
+    }
+}
+
+fn form_staged[K: codec + send, E](
+    mut body: std.http.Responder,
+    mut chunk: Bytes,
+    mut draft: Draft,
+    take decoder: std.http.Multipart,
+    caps: FormCaps,
+    key: fn(Inline[u8, 32]) -> K,
+    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
+) -> Result[List[Kept[K]], UploadError[E]] waits {
+    let mut form = take decoder
+    let sink = scoped fn(event: std.http.MultipartEvent) -> Result[(), UploadError[E]] waits {
+        match event {
+            PartStart(part) => start_part(mut draft, part, caps, write),
+            PartData(data) => part_data(mut draft, data, caps, write),
+            PartEnd => end_part(mut draft, write),
+        }
+    }
+    loop {
+        let n = runner.http_fill_chunk(mut body, mut chunk) ?=> Body
+        if n != 0 {
+            std.http.multipart_feed(mut form, chunk, sink) ?=> form_fault
+        }
+        if n < list.capacity(chunk) {
+            break
+        }
+    }
+    std.http.multipart_finish(take form, sink) ?=> form_fault
+    let mut uploads: List[(store.BlobUpload, K)] = list.with_capacity(list.len(draft.files))
+    let mut kept: List[Kept[K]] = list.with_capacity(list.len(draft.files))
+    for file in draft.files {
+        let sum = std.sha256.finish(file.digest)
+        list.push(mut uploads, (file.id, key(sum)))
+        list.push(mut kept, Kept(key: key(sum), size: file.size))
+    }
+    let KeptAll(infos) = (write(Keep(take uploads)) ?=> Writer) else {
+        return Error(WriterProtocol)
+    }
+    if list.len(infos) != list.len(kept) {
+        return Error(WriterProtocol)
+    }
+    Ok(take kept)
+}
+
+/// Streams a multipart/form-data body. Each file is staged as it arrives. After
+/// the closing delimiter one Keep makes all files visible, or none. A form
+/// without files sends an empty Keep. Every error aborts every staged upload.
+/// `key` is as in `upload_raw`. Memory stays within two Store chunks, one
+/// header block, `held`, and what the writer keeps.
+pub fn upload_form[K: codec + send, E](
+    mut body: std.http.Responder,
+    content_type: Bytes,
+    collection: store.Blobs[K],
+    caps: FormCaps,
+    key: fn(Inline[u8, 32]) -> K,
+    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
+) -> Result[Form[K], UploadError[E]] waits {
+    let decoder = std.http.multipart(content_type, caps.wire) ?=> Malformed
+    let mut chunk = chunk_buffer(collection) ?=> Buffer
+    let mut draft = Draft(
+        fields: list.new(),
+        files: list.new(),
+        in_file: false,
+        held: 0,
+        file_total: 0,
+        pending: chunk_buffer(collection) ?=> Buffer,
+    )
+    let outcome = form_staged(mut body, mut chunk, mut draft, take decoder, caps, key, write)
+    let kept = match take outcome {
+        Ok(take kept) => take kept,
+        Error(take cause) => {
+            let mut fault = take cause
+            for file in draft.files {
+                if let Error(take cleanup) = abandon(file.id, write) {
+                    fault = take cleanup
+                }
+            }
+            return Error(take fault)
+        },
+    }
+    let mut rest = take kept
+    list.reverse(mut rest)
+    let mut done: List[FormFile[K]] = list.with_capacity(list.len(draft.files))
+    for take file in replace(mut draft.files, list.new()) {
+        let Some(take one) = list.pop(mut rest) else {
+            return Error(WriterProtocol)
+        }
+        let StagedFile(
+            field: take field,
+            filename: take filename,
+            media: take media,
+            ..,
+        ) = take file
+        list.push(mut done, FormFile(take field, take filename, take media, kept: take one))
+    }
+    Ok(Form(fields: replace(mut draft.fields, list.new()), files: take done))
 }

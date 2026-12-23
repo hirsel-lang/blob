@@ -412,6 +412,99 @@ fn raw_route(
     }
 }
 
+// `held` is five rows and the 50 bytes of names, values and types in
+// `whole_form`. Its files hold 2058 bytes.
+const FORM_CAPS: http.FormCaps = http.FormCaps(
+    wire: std.http.MultipartLimits(total: 49152, headers: 256, part: 2048, parts: 6),
+    files: 3,
+    file_total: 2058,
+    fields: 2,
+    field_bytes: 7,
+    held: 2610,
+)
+
+fn show(mut out: Bytes, value: Option[Bytes]) {
+    list.push(mut out, b':')
+    list.append(
+        mut out,
+        match value {
+            Some(text) => text,
+            None => b"-",
+        },
+    )
+}
+
+fn form_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut body: std.http.Responder,
+    state: ServerState,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(raw) = std.http.field(req, b"authorization") else {
+        return reply(401)
+    }
+    let Some(media) = std.http.field(req, b"content-type") else {
+        return reply(415)
+    }
+    let cookie = result.unwrap(string.from_utf8(std.http.copy_bytes(raw)))
+    let dispatch = scoped fn(
+        take operation: http.Write[String],
+    ) -> Result[http.Receipt, WriteError] waits {
+        let (
+            to,
+            from,
+        ): (
+            Sender[Result[http.Receipt, WriteError]],
+            Receiver[Result[http.Receipt, WriteError]],
+        ) = channel.new(1)
+        channel.send(state.store, Save(string.from(cookie), take operation, take to))
+            ?=> |_| StoreFailure
+        (channel.receive(from) ?=> |_| StoreFailure)
+    }
+    let form = match http.upload_form(
+        mut body,
+        media,
+        state.blobs,
+        FORM_CAPS,
+        std.sha256.hex_of,
+        dispatch,
+    ) {
+        Ok(take form) => take form,
+        Error(Malformed(_)) => return reply(400),
+        Error(OverLimit(limit)) => {
+            return reply(
+                match limit {
+                    FormFiles => 461,
+                    FormFileTotal => 462,
+                    FormFields => 463,
+                    FormFieldBytes => 464,
+                    FormHeld => 465,
+                },
+            )
+        },
+        Error(Writer(Forbidden)) => return reply(403),
+        Error(_) => return reply(503),
+    }
+    let mut out: Bytes = list.new()
+    for (name, value) in form.fields {
+        list.append(mut out, name)
+        list.push(mut out, b'=')
+        list.append(mut out, value)
+        list.push(mut out, b'\n')
+    }
+    for file in form.files {
+        list.append(mut out, file.field)
+        show(mut out, file.filename)
+        show(mut out, file.media)
+        show(mut out, Some(std.http.copy_bytes(string.as_bytes(file.kept.key))))
+        let mut size = string.new()
+        string.push_uint(mut size, file.kept.size, 10, 0, '0')
+        show(mut out, Some(std.http.copy_bytes(string.as_bytes(size))))
+        list.push(mut out, b'\n')
+    }
+    Ok(Reply(std.http.response(201u16, take out, true)?))
+}
+
 fn download_route(
     req: std.http.Request,
     _scratch: Region,
@@ -509,6 +602,13 @@ fn serve_http(take job: ListenerJob) waits {
         "POST",
         "/raw/content",
         http.upload_route(raw_route, BODY_MAX),
+    ))
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "POST",
+        "/form/content",
+        http.upload_route(form_route, BODY_MAX),
     ))
     result
         .unwrap(std.router.add(
@@ -2170,6 +2270,177 @@ fn blob_raw_upload_into_a_full_store_leaves_nothing(
     expect_aborted(c, test)
     assert(settle(test).logical == before)
     assert(expect_whole(net, c, test, "/fill-0", BODY_MAX))
+    let _ = finish_server(take test)
+    Ok(())
+}
+
+type FormPart {
+    head: String,
+    content: Bytes
+}
+
+fn plain(name: String, value: Bytes) -> FormPart {
+    FormPart(head: "Content-Disposition: form-data; name=\"\(name)\"\r\n", content: clone(value))
+}
+
+fn upload_part(name: String, filename: String, media: String, take content: Bytes) -> FormPart {
+    let mut head = "Content-Disposition: form-data; name=\"\(name)\"; filename=\"\(filename)\"\r\n"
+    string.push(mut head, media)
+    FormPart(take head, take content)
+}
+
+// The first file's name must never matter to where its bytes go.
+fn whole_form() -> List[FormPart] {
+    [
+        plain("a", b"one two"),
+        upload_part("up", "../../etc/passwd", "Content-Type: image/png\r\n", block(0, 1029)),
+        plain("note", b""),
+        upload_part("up", "b.txt", "", block(0, 1029)),
+        upload_part("none", "", "", list.new()),
+    ]
+}
+
+fn encode_form(parts: List[FormPart], closed: bool) -> Bytes {
+    let mut out: Bytes = list.new()
+    for part in parts {
+        list.append(mut out, b"--edge\r\n")
+        list.append(mut out, string.as_bytes(part.head))
+        list.append(mut out, b"\r\n")
+        list.append(mut out, part.content)
+        list.append(mut out, b"\r\n")
+    }
+    if closed {
+        list.append(mut out, b"--edge--\r\n")
+    }
+    take out
+}
+
+fn begin_form(n: Net, c: Clock, test: TestServer, form: Bytes) -> std.http_client.Connection waits {
+    let mut client = dial(
+        n,
+        c,
+        test.address,
+        "POST",
+        "/form/content",
+        TEST_COOKIE,
+        Some(("Content-Type", "multipart/form-data; boundary=edge")),
+        Chunked,
+    )
+    let mut at = 0u64
+    while at < list.len(form) {
+        let end = order.min(at + 193, list.len(form))
+        result.unwrap(std.http_client.write(mut client, list.slice(form, at, end)))
+        at = end
+    }
+    take client
+}
+
+@test
+fn blob_form_upload_returns_fields_and_keeps_files(
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+) -> Result[(), ()] waits {
+    let test = start_server(c, random, tasks, net, InMemory(ROOMY))
+    let want = "a=one two\nnote=\nup:../../etc/passwd:image/png:\(TAIL_CONTENT):1029\nup:b.txt:-:\(TAIL_CONTENT):1029\nnone:-:-:\(EMPTY_CONTENT):0\n"
+    let mut logical = 0u64
+    for round in [0u64, 1u64] {
+        let mut client = begin_form(net, c, test, encode_form(whole_form(), true))
+        result.unwrap(std.http_client.finish_request(mut client, 4096))
+        assert(status(client) == 201)
+        let mut got: Bytes = list.with_capacity(1024)
+        while result.unwrap(std.http_client.read(mut client, mut got)) != 0 {}
+        std.http_client.close(take client)
+        assert(got == string.as_bytes(want))
+        assert(expect_whole(net, c, test, content_path(TAIL_CONTENT), 1029))
+        assert(expect_whole(net, c, test, content_path(EMPTY_CONTENT), 0))
+        let now = settle(test).logical
+        assert(round == 0 || now == logical)
+        logical = now
+    }
+    let _ = finish_server(take test)
+    Ok(())
+}
+
+fn form_refused(
+    n: Net,
+    c: Clock,
+    test: TestServer,
+    parts: List[FormPart],
+    closed: bool,
+    want: u16,
+    staged: u64,
+) waits {
+    let mut client = begin_form(n, c, test, encode_form(parts, closed))
+    result.unwrap(std.http_client.finish_request(mut client, 0))
+    let code = status(client)
+    std.http_client.close(take client)
+    if code != want {
+        fail("form answered \(code), not \(want)")
+    }
+    for _ in 0 .. staged {
+        expect_aborted(c, test)
+    }
+}
+
+fn good() -> FormPart {
+    upload_part("up", "a", "", block(0, 1029))
+}
+
+fn none() -> FormPart {
+    upload_part("up", "a", "", list.new())
+}
+
+// Every form stages a good file before the fault. Each limit is passed by one.
+@test
+fn blob_form_upload_failures_leave_nothing(
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+) -> Result[(), ()] waits {
+    let test = start_server(c, random, tasks, net, InMemory(ROOMY))
+    // The first upload also creates the collection's own row.
+    assert(upload_status(net, c, test, "/first", 1) == 201)
+    let empty = settle(test).logical
+    form_refused(net, c, test, [good(), none(), none(), none()], true, 461, 3)
+    form_refused(
+        net,
+        c,
+        test,
+        [good(), good(), upload_part("up", "a", "", block(0, 1))],
+        true,
+        462,
+        3,
+    )
+    form_refused(
+        net,
+        c,
+        test,
+        [good(), plain("a", b""), plain("b", b""), plain("c", b"")],
+        true,
+        463,
+        1,
+    )
+    form_refused(net, c, test, [good(), plain("a", b"12345678")], true, 464, 1)
+    let mut long = whole_form()
+    long[4] = upload_part("nones", "", "", list.new())
+    form_refused(net, c, test, long, true, 465, 2)
+    form_refused(net, c, test, [none(), upload_part("up", "a", "", block(0, 2049))], true, 400, 2)
+    form_refused(net, c, test, [good(), plain("a", b"")], false, 400, 1)
+    form_refused(net, c, test, [good(), upload_part("up", "a", "", block(0, WIDTH))], true, 403, 2)
+    let cut = begin_form(net, c, test, encode_form([good(), good()], false))
+    let mut appended = 0u64
+    while appended < 4 {
+        result.unwrap(channel.receive_until(test.appended, At(c, deadline(c))))
+        appended += 1
+    }
+    std.http_client.close(take cut)
+    expect_aborted(c, test)
+    expect_aborted(c, test)
+    assert(settle(test).logical == empty)
+    assert(!expect_whole(net, c, test, content_path(TAIL_CONTENT), 1029))
     let _ = finish_server(take test)
     Ok(())
 }
