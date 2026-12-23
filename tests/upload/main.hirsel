@@ -1,0 +1,656 @@
+// Uploads through a real server and a Directory Store in the working directory.
+//
+//   upload raw BYTES       one upload; prints the key and the size it was kept under
+//   upload full            on a small file system: uploads until the disk is full
+//   upload kill PROGRAM    60 server processes, each killed around one upload
+//
+// `serve ROUND` is the server process of `kill`.
+
+const CHUNK: u64 = 65536
+
+const LARGEST: u64 = 1073741824
+
+const MILLI: u64 = 1000000
+
+const STEPS: u64 = 1000000000
+
+const FULL_BODY: u64 = 1048576
+
+const BALLAST: u64 = 4194304
+
+const KILL_CHUNKS: u64 = 16
+
+const KILLS: u64 = 60
+
+// The body repeats this many bytes, and `PATTERN` holds whole repetitions.
+const PERIOD: u64 = 251
+
+const PATTERN: u64 = 64256
+
+type Ask: send =
+    Save(blob.http.Write[String], Sender[Result[blob.http.Receipt, ()]])
+    | Look(String, Sender[Option[u64]])
+    | Erase(String, Sender[bool])
+    | Settle(Sender[(u64, u64)])
+
+type Writer: send {
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    asks: Receiver[Ask],
+    ready: Sender[store.Blobs[String]],
+}
+
+type Site: send {
+    blobs: store.Blobs[String],
+    asks: Sender[Ask],
+}
+
+type Web: send {
+    listener: Listener,
+    clock: Clock,
+    tasks: Tasks,
+    site: Site,
+    stop: Receiver[u64],
+}
+
+type Server {
+    address: Addr,
+    asks: Sender[Ask],
+    stop: Sender[u64],
+    web: Task[()],
+    writer: Task[bool],
+}
+
+fn declarations(mut schema: store.Declare) -> Result[store.Blobs[String], store.Error] {
+    store.declare_blobs(
+        mut schema,
+        "uploads",
+        std.codec.key_string(),
+        store.BlobLimits(chunk: int.truncate(CHUNK), max: LARGEST),
+    )
+}
+
+fn open_store(
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(store.Db, store.Blobs[String]), store.Error] waits {
+    let mut settings = store.default_settings()
+    settings.resident_limit = Some(200135528)
+    settings.checkpoint_bytes = Some(262144)
+    settings.writer_pin_bytes = Some(34471936)
+    settings.cache_bytes = Some(69992448)
+    let mut db = store.open(
+        tasks,
+        result.unwrap(host.open_dir(dir, "store")),
+        clock,
+        random,
+        store.writer_opening(Directory, 2147483648, take settings),
+    )?
+    let blobs = store.bind_declaration(mut db, Migrate, declarations)?
+    let (_, id) = store.blobs_identity(blobs)
+    store.set_residency(mut db, id, Tiered(compress: false))?
+    Ok((take db, take blobs))
+}
+
+// Runs `work` in one transaction. With `durable`, waits until it is on disk.
+fn commit[I: inert, R](
+    mut db: store.Db,
+    durable: bool,
+    input: I,
+    work: fn(mut store.Tx, I) -> Result[R, store.Error],
+) -> Result[R, ()] waits {
+    match store.run(mut db, Some(STEPS), input, work) {
+        Ok(Committed(store.Done(value: take value, ticket, ..))) => {
+            if durable {
+                store.durable(mut db, ticket) ?=> |_| ()
+            }
+            Ok(take value)
+        },
+        _ => Error(()),
+    }
+}
+
+fn save(
+    mut tx: store.Tx,
+    input: (store.Blobs[String], blob.http.Write[String]),
+) -> Result[blob.http.Receipt, store.Error] {
+    blob.http.apply(mut tx, input.0, clone(input.1))
+}
+
+fn erase(mut tx: store.Tx, input: (store.Blobs[String], String)) -> Result[bool, store.Error] {
+    store.blob_erase(mut tx, input.0, input.1)
+}
+
+// No upload is live here, so every staged one is stale.
+fn sweep(mut tx: store.Tx, blobs: store.Blobs[String]) -> Result[u64, store.Error] {
+    store.blob_sweep(mut tx, blobs, 18446744073709551615u64, 64)
+}
+
+// The size of the content under `key`, all of it read back and digested.
+fn stored(db: store.Db, blobs: store.Blobs[String], key: String) -> Option[u64] waits {
+    let reader = result.unwrap(store.reader(db))
+    let snapshot = store.snapshot(db)
+    let Some(info) = result.unwrap(store.blob_info(reader, snapshot, blobs, key)) else {
+        return None
+    }
+    let mut digest = std.sha256.start()
+    let mut size = 0u64
+    for n in 0u64 .. info.chunks {
+        let Some(chunk) = result.unwrap(store.blob_read(reader, snapshot, blobs, info, n)) else {
+            fail("a visible upload lacks chunk \(n)")
+        }
+        std.sha256.add(mut digest, chunk, 0, list.len(chunk))
+        size += list.len(chunk)
+    }
+    if size != info.size || std.sha256.hex_of(std.sha256.finish(digest)) != key {
+        fail("a visible upload is not the content its key names")
+    }
+    Some(size)
+}
+
+// Whether Store closed with everything on disk.
+fn write_store(take job: Writer) -> bool waits {
+    let Writer(dir, clock, random, tasks, asks: take asks, ready: take ready) = take job
+    let Ok((take opened, blobs)) = open_store(dir, clock, random, tasks) else {
+        return false
+    }
+    let mut db = take opened
+    let mut healthy = true
+    result.unwrap(channel.send(ready, clone(blobs)))
+    while let Ok(take ask) = channel.receive(asks) {
+        match take ask {
+            Save(take operation, take to) => {
+                let last = match operation {
+                    Keep(_) => true,
+                    _ => false,
+                }
+                let done = commit(mut db, last, (clone(blobs), take operation), save)
+                if let Error(()) = done {
+                    healthy = false
+                }
+                let _ = channel.send(to, take done)
+            },
+            Look(key, take to) => {
+                let _ = channel.send(to, stored(db, blobs, key))
+            },
+            Erase(take key, take to) => {
+                let found = result.unwrap(commit(mut db, true, (clone(blobs), take key), erase))
+                let _ = channel.send(to, found)
+            },
+            Settle(take to) => {
+                let mut swept = 0u64
+                loop {
+                    let n = result.unwrap(commit(mut db, true, clone(blobs), sweep))
+                    if n == 0 {
+                        break
+                    }
+                    swept += n
+                }
+                let _ = channel.send(to, (swept, store.accounts(db).logical))
+            },
+        }
+    }
+    // A Store whose disk refused a write takes no more until it is opened again.
+    if !healthy {
+        store.allow_unverified_teardown(mut db)
+    }
+    result.is_ok(store.close(take db)) && healthy
+}
+
+fn upload_route(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut body: std.http.Responder,
+    site: Site,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let write = scoped fn(
+        take operation: blob.http.Write[String],
+    ) -> Result[blob.http.Receipt, ()] waits {
+        let (
+            to,
+            from,
+        ): (
+            Sender[Result[blob.http.Receipt, ()]],
+            Receiver[Result[blob.http.Receipt, ()]],
+        ) = channel.new(1)
+        channel.send(site.asks, Save(take operation, take to)) ?=> |_| ()
+        (channel.receive(from) ?=> |_| ())
+    }
+    match blob.http.upload_raw(mut body, site.blobs, std.sha256.hex_of, write) {
+        Ok(kept) => {
+            Ok(Reply(
+                std.http.response(201u16, string.into_bytes("\(kept.key) \(kept.size)\n"), true)?,
+            ))
+        },
+        Error(Body(e)) => std.http.empty_reply(e.status, true),
+        Error(_) => std.http.empty_reply(503, true),
+    }
+}
+
+fn serve_web(take job: Web) waits {
+    let Web(listener: take listener, clock, tasks, site: take site, stop: take stop) = take job
+    let (log, _) = provide.stderr(bytes 0, None)
+    let mut listeners: List[Listener] = list.with_capacity(1)
+    list.push(mut listeners, take listener)
+    let mut routes: std.router.Builder[Site] = std.router.builder()
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "POST",
+        "/raw",
+        blob.http.upload_route(upload_route, LARGEST),
+    ))
+    let mut cfg = std.http.defaults()
+    cfg.handler_bytes = 4 * CHUNK
+    cfg.body_ms = 300000
+    cfg.handler_ms = 300000
+    let make: scoped[view] fn() -> Site = fn() -> Site {
+        Site(blobs: clone(site.blobs), asks: channel.sender(site.asks))
+    }
+    result
+        .unwrap(std.http.serve_with_factory(
+        take listeners,
+        clock,
+        tasks,
+        log,
+        take cfg,
+        result.unwrap(std.router.build(take routes)),
+        4096,
+        make,
+        Some(take stop),
+    ))
+}
+
+// None when the Store cannot be opened.
+fn start(dir: Dir, n: Net, c: Clock, random: Random, tasks: Tasks) -> Option[Server] waits {
+    let (asks, asked): (Sender[Ask], Receiver[Ask]) = channel.new(4)
+    let (
+        ready,
+        opened,
+    ): (Sender[store.Blobs[String]], Receiver[store.Blobs[String]]) = channel.new(1)
+    let writer = task.spawn(
+        tasks,
+        bytes 268435456,
+        Writer(dir, clock: c, random, tasks, asks: take asked, ready: take ready),
+        write_store,
+    )
+    let Ok(take blobs) = channel.receive(opened) else {
+        let _ = result.unwrap(task.join(take writer))
+        return None
+    }
+    let (take listener, address) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (stop, stopped): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let web = task.spawn(
+        tasks,
+        bytes 16777216,
+        Web(
+            listener: take listener,
+            clock: c,
+            tasks,
+            site: Site(blobs: take blobs, asks: channel.sender(asks)),
+            stop: take stopped,
+        ),
+        serve_web,
+    )
+    Some(Server(address, asks: take asks, stop: take stop, web: take web, writer: take writer))
+}
+
+fn halt(take server: Server) -> bool waits {
+    let Server(
+        asks: take asks,
+        stop: take stop,
+        web: take web,
+        writer: take writer,
+        ..,
+    ) = take server
+    drop(take asks)
+    result.unwrap(channel.send(stop, 0))
+    result.unwrap(task.join(take web))
+    result.unwrap(task.join(take writer))
+}
+
+fn look(server: Server, key: String) -> Option[u64] waits {
+    let (to, from): (Sender[Option[u64]], Receiver[Option[u64]]) = channel.new(1)
+    result.unwrap(channel.send(server.asks, Look(string.from(key), take to)))
+    result.unwrap(channel.receive(from))
+}
+
+fn remove(server: Server, key: String) -> bool waits {
+    let (to, from): (Sender[bool], Receiver[bool]) = channel.new(1)
+    result.unwrap(channel.send(server.asks, Erase(string.from(key), take to)))
+    result.unwrap(channel.receive(from))
+}
+
+// Sweeps, then returns what the sweep removed and Store's logical bytes.
+fn settle(server: Server) -> (u64, u64) waits {
+    let (to, from): (Sender[(u64, u64)], Receiver[(u64, u64)]) = channel.new(1)
+    result.unwrap(channel.send(server.asks, Settle(take to)))
+    result.unwrap(channel.receive(from))
+}
+
+fn pattern(seed: u64) -> Bytes {
+    let mut data: Bytes = list.with_capacity(PATTERN)
+    for at in 0u64 .. PATTERN {
+        list.push(mut data, int.narrow((at * 7 + 3 + seed) % PERIOD))
+    }
+    take data
+}
+
+fn key_of(seed: u64, total: u64) -> String {
+    let data = pattern(seed)
+    let mut digest = std.sha256.start()
+    let mut at = 0u64
+    while at < total {
+        let n = order.min(PATTERN, total - at)
+        std.sha256.add(mut digest, data, 0, n)
+        at += n
+    }
+    std.sha256.hex_of(std.sha256.finish(digest))
+}
+
+// A request for `total` bytes with the first `sent` of them on their way.
+fn begin(
+    n: Net,
+    c: Clock,
+    address: Addr,
+    seed: u64,
+    total: u64,
+    sent: u64,
+) -> std.http_client.Connection waits {
+    let mut client = result
+        .unwrap(std.http_client.dial(
+        n,
+        address,
+        "a",
+        c,
+        std.http_client.Request(
+            method: "POST",
+            target: "/raw",
+            headers: list.new(),
+            body: Fixed(total),
+        ),
+        std.clock.deadline_after_ms(host.mono_ns(c), 300000),
+    ))
+    let data = pattern(seed)
+    let mut at = 0u64
+    while at < sent {
+        let size = order.min(PATTERN, sent - at)
+        // A server that refuses the upload stops reading it.
+        if let Error(_) = std.http_client.write(mut client, list.slice(data, 0, size)) {
+            break
+        }
+        at += size
+    }
+    take client
+}
+
+// The status and the body of the answer, or None when there is none.
+fn answer(take open: std.http_client.Connection) -> Option[(u16, String)] waits {
+    let mut client = take open
+    if let Error(_) = std.http_client.finish_request(mut client, 4096) {
+        return None
+    }
+    let code = std.http_client.status(std.http_client.head(client))
+    let mut got: Bytes = list.with_capacity(4096)
+    loop {
+        match std.http_client.read(mut client, mut got) {
+            Ok(0) => break,
+            Ok(_) => {},
+            Error(_) => return None,
+        }
+    }
+    std.http_client.close(take client)
+    Some((code, result.unwrap(string.from_utf8(take got))))
+}
+
+fn once(
+    dir: Dir,
+    n: Net,
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    total: u64,
+    output: Stdout,
+    notes: Stderr,
+) waits {
+    result.unwrap(host.mkdir(dir, "store"))
+    let server = option.unwrap(start(dir, n, c, random, tasks))
+    let began = host.mono_ns(c)
+    let Some((201, text)) = answer(begin(n, c, server.address, 0, total, total)) else {
+        fail("the upload was refused")
+    }
+    let took = host.mono_ns(c) - began
+    assert(halt(take server))
+    result.unwrap(stdout.write(output, text))
+    result
+        .unwrap(stderr.write(
+        notes, "hirsel-perf {\"helpers\":[],\"cache_hit\":false,\"prior_ops\":0,\"visited_bytes\":\(total),\"returned_bytes\":\(string.byte_len(text)),\"first_ns\":\(took)}\n",
+    ))
+}
+
+// Fills the disk with uploads. The refused one must leave nothing to see, and
+// after a restart with a little room the Store must hold every other one, give
+// back what the refused one staged, and take uploads again.
+fn full(dir: Dir, n: Net, c: Clock, random: Random, tasks: Tasks, output: Stdout) waits {
+    result.unwrap(host.mkdir(dir, "store"))
+    let mut spare = result.unwrap(host.open(dir, "ballast", CreateNew))
+    let filler = pattern(0)
+    let mut at = 0u64
+    while at < BALLAST {
+        result.unwrap(host.write(mut spare, filler))
+        at += PATTERN
+    }
+    drop(take spare)
+    let first = option.unwrap(start(dir, n, c, random, tasks))
+    let mut kept = 0u64
+    loop {
+        assert(kept < PERIOD - 1)
+        match answer(begin(n, c, first.address, kept, FULL_BODY, FULL_BODY)) {
+            Some((201, _)) => {},
+            Some((503, _)) => break,
+            Some((code, _)) => fail("a full disk answered \(code)"),
+            None => fail("a full disk gave no answer"),
+        }
+        kept += 1
+    }
+    assert(kept != 0)
+    assert(look(first, key_of(kept, FULL_BODY)) == None)
+    assert(!halt(take first))
+    let cramped = match start(dir, n, c, random, tasks) {
+        Some(take server) => {
+            assert(look(server, key_of(kept, FULL_BODY)) == None)
+            if halt(take server) {
+                "opens and closes"
+            } else {
+                "opens but does not close"
+            }
+        },
+        None => "does not open",
+    }
+    result.unwrap(host.remove(dir, "ballast"))
+    let again = option.unwrap(start(dir, n, c, random, tasks))
+    for seed in 0u64 .. kept {
+        assert(look(again, key_of(seed, FULL_BODY)) == Some(FULL_BODY))
+    }
+    assert(look(again, key_of(kept, FULL_BODY)) == None)
+    let (swept, held) = settle(again)
+    assert(remove(again, key_of(0, FULL_BODY)))
+    assert(held - settle(again).1 >= FULL_BODY)
+    let Some((201, _)) = answer(begin(n, c, again.address, kept, FULL_BODY, FULL_BODY)) else {
+        fail("no upload after the restart")
+    }
+    assert(look(again, key_of(kept, FULL_BODY)) == Some(FULL_BODY))
+    assert(settle(again).1 == held)
+    assert(halt(take again))
+    result
+        .unwrap(stdout.write(
+        output, "\(kept) uploads kept, the next refused with 503, \(swept) staged rows swept; the full disk \(cramped)\n",
+    ))
+}
+
+fn serve(
+    dir: Dir,
+    n: Net,
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    round: u64,
+    output: Stdout,
+) waits {
+    let server = option.unwrap(start(dir, n, c, random, tasks))
+    let mut present = 0u64
+    if round != 0 {
+        let key = key_of(round - 1, KILL_CHUNKS * CHUNK)
+        if let Some(size) = look(server, key) {
+            assert(size == KILL_CHUNKS * CHUNK && remove(server, key))
+            present = 1
+        }
+    }
+    let (swept, logical) = settle(server)
+    let port = server.address.port
+    result.unwrap(stdout.write(output, "\(port) \(present) \(swept) \(logical)\n"))
+    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 20000))
+}
+
+type Child {
+    process: Proc,
+    port: u64,
+    present: bool,
+    swept: u64,
+    logical: u64,
+}
+
+fn start_child(run_: HostExec, c: Clock, program: String, round: u64) -> Child waits {
+    let mut arguments: List[Bytes] = list.new()
+    list.push(mut arguments, b"serve")
+    list.push(mut arguments, string.into_bytes("\(round)"))
+    let Spawned(
+        take process,
+        _,
+        take lines,
+        _,
+    ) = result
+        .unwrap(exec.host_path(
+        run_,
+        program,
+        HostCommand(
+            args: take arguments,
+            inherit_env: false,
+            set: list.new(),
+            remove: list.new(),
+            cwd: string.new(),
+            stdin: Null,
+            stdout: Pipe,
+            stderr: Inherited,
+            foreground: false,
+        ),
+    ))
+    let mut from = option.unwrap(take lines)
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 15000))
+    let mut text: Bytes = list.with_capacity(256)
+    while list.len(text) == 0 || text[list.len(text) - 1] != b'\n' {
+        if result.unwrap(host.recv_bounded(mut from, mut text, 256, until)) == 0 {
+            fail("server \(round) did not start")
+        }
+    }
+    let line = result.unwrap(string.from_utf8(take text))
+    let mut words: List[u64] = list.with_capacity(4)
+    let mut at = 0u64
+    while let Some((word, next)) = string.next_split(string.trim(line), at, " ") {
+        list.push(mut words, result.unwrap(std.int.parse_uint(word, 10)))
+        at = next
+    }
+    Child(
+        process: take process,
+        port: words[0],
+        present: words[1] == 1,
+        swept: words[2],
+        logical: words[3],
+    )
+}
+
+// Rounds 0 to 15 of each 20 stop inside the body, 16 to 18 right after it, and
+// the last after the answer.
+fn kill(n: Net, c: Clock, run_: HostExec, dir: Dir, program: String, output: Stdout) waits {
+    result.unwrap(host.mkdir(dir, "store"))
+    let mut child = start_child(run_, c, program, 0)
+    let empty = child.logical
+    let (mut kept, mut lost, mut staged) = (0u64, 0u64, 0u64)
+    for round in 0u64 .. KILLS {
+        let step = round % 20
+        let total = KILL_CHUNKS * CHUNK
+        let address = std.net.localhost(int.narrow(child.port))
+        let mut answered = false
+        if step < 19 {
+            let sent = order.min((step + 1) * CHUNK, total)
+            let open = begin(n, c, address, round, total, sent)
+            host.sleep_until(c, host.mono_ns(c) + round % 5 * 10 * MILLI)
+            result.unwrap(exec.signal(mut child.process, SigKill))
+            drop(take open)
+        } else {
+            answered = match answer(begin(n, c, address, round, total, total)) {
+                Some((201, _)) => true,
+                _ => fail("an undisturbed upload was refused"),
+            }
+            result.unwrap(exec.signal(mut child.process, SigKill))
+        }
+        match result.unwrap(exec.wait(mut child.process, Never)) {
+            Signalled(9) => {},
+            _ => fail("server \(round) ended before it was killed"),
+        }
+        child = start_child(run_, c, program, round + 1)
+        if answered && !child.present {
+            fail("round \(round): an acknowledged upload is gone")
+        }
+        if child.logical > empty + 4096 {
+            fail("round \(round): \(child.logical - empty) bytes stay after the sweep")
+        }
+        if child.present {
+            kept += 1
+        } else {
+            lost += 1
+            if child.swept != 0 {
+                staged += 1
+            }
+        }
+    }
+    result.unwrap(exec.signal(mut child.process, SigKill))
+    let _ = exec.wait(mut child.process, Never)
+    assert(kept >= KILLS / 20 && lost != 0 && staged != 0)
+    result
+        .unwrap(stdout.write(
+        output, "\(KILLS) servers killed: \(kept) uploads kept, \(lost) lost, \(staged) of them swept from staging\n",
+    ))
+}
+
+fn number(args_: Args, at: u64) -> u64 {
+    let Some(word) = args.get(args_, at) else {
+        fail("a number is missing")
+    }
+    result.unwrap(std.int.parse_uint(word, 10))
+}
+
+pub fn main(
+    dir: Dir,
+    n: Net,
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    run_: HostExec,
+    args_: Args,
+    output: Stdout,
+    notes: Stderr,
+) -> Result[(), Exit] waits {
+    match option.unwrap(args.get(args_, 0)) {
+        "raw" => once(dir, n, c, random, tasks, number(args_, 1), output, notes),
+        "full" => full(dir, n, c, random, tasks, output),
+        "kill" => kill(n, c, run_, dir, option.unwrap(args.get(args_, 1)), output),
+        "serve" => serve(dir, n, c, random, tasks, number(args_, 1), output),
+        _ => return Error(Exit(status: 64)),
+    }
+    Ok(())
+}

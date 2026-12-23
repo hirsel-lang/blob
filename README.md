@@ -38,6 +38,21 @@ Nothing is visible before `Keep` commits. A lost connection, a full Store, a
 body over its limit or a refusal by the writer aborts the staged copy. When
 the process dies or the handler is cancelled, Store's sweep reclaims it.
 
+A full disk stops the Store: the open upload gets the writer's error, and
+every later write fails until you free some space and open the Store again.
+Acknowledged uploads are still there, and the sweep reclaims the refused one.
+
+Set two limits for large files. `std.http` ends a request body after `body_ms`
+and a handler after `handler_ms`, 30 seconds each by default. A Tiered
+Directory Store keeps about 13 KB of memory for each chunk until its next
+checkpoint, and a chunk adds only about 245 bytes to the journal that
+`checkpoint_bytes` counts. With 64 KiB chunks, a `checkpoint_bytes` of 256 KiB
+makes a checkpoint about every 64 MiB.
+
+[`tests/upload`](tests/upload/main.hirsel) runs these cases against a real
+server: a small file system that runs full, server processes killed around an
+upload, and one upload of any size for measuring.
+
 The package never reads a client's file name. If you store one, treat it as
 text to show and never as a path.
 

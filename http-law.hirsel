@@ -1662,13 +1662,17 @@ type Settled {
 
 // Sweeps every dead and staged upload, then reads Store's accounts.
 fn settle(test: TestServer) -> Settled waits {
+    settle_store(test.control)
+}
+
+fn settle_store(control: Sender[Command]) -> Settled waits {
     let (sent_sweep, sweep): (Sender[Result[u64, ()]], Receiver[Result[u64, ()]]) = channel.new(1)
-    result.unwrap(channel.send(test.control, Sweep(take sent_sweep)))
+    result.unwrap(channel.send(control, Sweep(take sent_sweep)))
     let Ok(swept) = result.unwrap(channel.receive(sweep)) else {
         fail("sweep")
     }
     let (sent, account): (Sender[(u64, u64)], Receiver[(u64, u64)]) = channel.new(1)
-    result.unwrap(channel.send(test.control, Account(take sent)))
+    result.unwrap(channel.send(control, Account(take sent)))
     let (logical, tiered) = result.unwrap(channel.receive(account))
     Settled(swept, logical, tiered)
 }
@@ -1865,9 +1869,11 @@ fn blob_http_tiered_cold_twin_matches_memory(
 // Seven whole chunks and part of an eighth.
 const CUT_BODY: u64 = 3684
 
+const CUT_CONTENT: String = "05ca6d45c51242a3f0873fb38ca562e907d8a95337879c82827160532b668639"
+
 const SEED_BODY: u64 = 1029
 
-// One session on `image` that uploads /cut, with a stop armed before the
+// One session on `image` that uploads to `target`, with a stop armed before the
 // `k`th gated write or barrier after the Store opened, counting on into the
 // writer's closing checkpoint. Returns the image, the
 // upload's status, whether the stop fired, the gated operations the upload
@@ -1878,6 +1884,7 @@ fn cut_session(
     tasks: Tasks,
     net: Net,
     take image: std.sim.fs.Fs,
+    target: String,
     arm: Option[u64],
 ) -> (std.sim.fs.Fs, u16, bool, u64, u64) waits {
     let disk = mount(tasks, c, take image)
@@ -1890,7 +1897,7 @@ fn cut_session(
             ArmStop(after: k, scope: WriteOrBarrier, fired: take fired),
         )
     }
-    let code = upload_status(net, c, test, "/cut", CUT_BODY)
+    let code = upload_status(net, c, test, target, CUT_BODY)
     let served = int.saturating_sub(latest.read(disk.counts).writes, armed)
     while let Ok(_) = channel.try_receive(test.aborted) {}
     let mut logical = 0u64
@@ -1940,66 +1947,75 @@ fn blob_http_upload_power_cut_recovers(
     let before = settle(seeder).logical
     let _ = finish_server(take seeder)
     base = unmount(take seeding)
-    let (_, code, fired, n, after) = cut_session(c, random, tasks, net, clone(base), None)
-    if code != 201 || fired || n == 0 || after <= before {
-        fail("an uncut upload commits")
-    }
-    let mut lost = 0u64
-    let mut kept = 0u64
-    let mut orphaned = 0u64
-    // The last cuts land after the 201, in the writer's closing checkpoint.
-    for k in 0u64 .. n + 3 {
+    let raw = content_path(CUT_CONTENT)
+    for (target, path) in [("/cut", "/cut"), ("/raw/content", raw)] {
         let (
-            take image,
-            answered,
-            stopped,
             _,
-            _,
-        ) = cut_session(c, random, tasks, net, clone(base), Some(k))
-        if !stopped {
-            fail("a stop inside the upload's writes fires")
+            code,
+            fired,
+            n,
+            after,
+        ) = cut_session(c, random, tasks, net, clone(base), target, None)
+        if code != 201 || fired || n == 0 || after <= before {
+            fail("an uncut upload commits")
         }
-        let mut cut = take image
-        power_cut(mut cut, 30326 + k)
-        let disk = mount(tasks, c, take cut)
-        let test = disk_server(c, random, tasks, net, disk)
-        if !expect_whole(net, c, test, "/seed", SEED_BODY) {
-            fail("a power cut lost an earlier blob")
+        let mut lost = 0u64
+        let mut kept = 0u64
+        let mut orphaned = 0u64
+        // The last cuts land after the 201, in the writer's closing checkpoint.
+        for k in 0u64 .. n + 3 {
+            let (
+                take image,
+                answered,
+                stopped,
+                _,
+                _,
+            ) = cut_session(c, random, tasks, net, clone(base), target, Some(k))
+            if !stopped {
+                fail("a stop inside the upload's writes fires")
+            }
+            let mut cut = take image
+            power_cut(mut cut, 30326 + k)
+            let disk = mount(tasks, c, take cut)
+            let test = disk_server(c, random, tasks, net, disk)
+            if !expect_whole(net, c, test, "/seed", SEED_BODY) {
+                fail("a power cut lost an earlier blob")
+            }
+            let present = expect_whole(net, c, test, path, CUT_BODY)
+            if answered == 201 && !present {
+                fail("a power cut lost an acknowledged upload")
+            }
+            if present {
+                kept += 1
+            } else {
+                lost += 1
+            }
+            let recovered = settle(test)
+            if recovered.logical
+                != (
+                    if present {
+                        after
+                    } else {
+                        before
+                    }
+                ) {
+                fail("recovery left quota charged for staged chunks")
+            }
+            if !present && recovered.swept != 0 {
+                orphaned += 1
+            }
+            if upload_status(net, c, test, target, CUT_BODY) != 201 {
+                fail("an upload retried after a power cut fails")
+            }
+            if settle(test).logical != after || !expect_whole(net, c, test, path, CUT_BODY) {
+                fail("a retried upload differs from an uncut one")
+            }
+            let _ = finish_server(take test)
+            let _ = unmount(take disk)
         }
-        let present = expect_whole(net, c, test, "/cut", CUT_BODY)
-        if answered == 201 && !present {
-            fail("a power cut lost an acknowledged upload")
+        if lost == 0 || kept == 0 || orphaned == 0 {
+            fail("no cut rolled the upload back, kept it, or left staged chunks to reclaim")
         }
-        if present {
-            kept += 1
-        } else {
-            lost += 1
-        }
-        let recovered = settle(test)
-        if recovered.logical
-            != (
-                if present {
-                    after
-                } else {
-                    before
-                }
-            ) {
-            fail("recovery left quota charged for staged chunks")
-        }
-        if !present && recovered.swept != 0 {
-            orphaned += 1
-        }
-        if upload_status(net, c, test, "/cut", CUT_BODY) != 201 {
-            fail("an upload retried after a power cut fails")
-        }
-        if settle(test).logical != after || !expect_whole(net, c, test, "/cut", CUT_BODY) {
-            fail("a retried upload differs from an uncut one")
-        }
-        let _ = finish_server(take test)
-        let _ = unmount(take disk)
-    }
-    if lost == 0 || kept == 0 || orphaned == 0 {
-        fail("no cut rolled the upload back, kept it, or left staged chunks to reclaim")
     }
     Ok(())
 }
@@ -2102,7 +2118,26 @@ fn blob_raw_upload_failures_leave_nothing(
     expect_aborted(c, test)
     assert(settle(test).logical == empty)
     assert(!expect_whole(net, c, test, content_path(PAIR_CONTENT), 2 * WIDTH))
-    let _ = finish_server(take test)
+    // The server stops at once, so the handler is cancelled inside the body.
+    while let Ok(()) = channel.try_receive(test.appended) {}
+    let mut open = dial(net, c, test.address, "POST", "/raw/content", TEST_COOKIE, None, Chunked)
+    send_blob(mut open, 2 * WIDTH)
+    result.unwrap(channel.receive_until(test.appended, At(c, deadline(c))))
+    let TestServer(
+        server: take server,
+        reader: take reader,
+        writer: take writer,
+        stop: take stop,
+        control: take control,
+        ..,
+    ) = take test
+    result.unwrap(channel.send(stop, 0))
+    result.unwrap(task.join(take server))
+    assert(settle_store(control).logical == empty)
+    drop(take open)
+    drop(take control)
+    let _ = result.unwrap(task.join(take reader))
+    result.unwrap(task.join(take writer))
     Ok(())
 }
 
