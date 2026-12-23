@@ -459,6 +459,13 @@ fn form_staged[K: codec + send, E](
 /// without files sends an empty Keep. Every error aborts every staged upload.
 /// `key` is as in `upload_raw`. Memory stays within two Store chunks, one
 /// header block, `held`, and what the writer keeps.
+///
+/// The fields, file names and media types are returned after the files are kept,
+/// so an application records them in a second transaction. If it stops between
+/// the two, the files stay in the collection under their content keys with
+/// no record of the form. Sending the same form again finds the same keys. An
+/// application that does not want such files to stay records each key in the
+/// Keep transaction and later deletes the keys that no form refers to.
 pub fn upload_form[K: codec + send, E](
     mut body: std.http.Responder,
     content_type: Bytes,
