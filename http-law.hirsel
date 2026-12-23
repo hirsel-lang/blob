@@ -1973,6 +1973,26 @@ const CUT_CONTENT: String = "05ca6d45c51242a3f0873fb38ca562e907d8a95337879c82827
 
 const SEED_BODY: u64 = 1029
 
+// Two files of different contents, which one Keep makes visible.
+fn cut_form() -> List[FormPart] {
+    [
+        upload_part("up", "a", "", block(0, 1029)),
+        plain("a", b"one"),
+        upload_part("up", "b", "", block(0, 2 * WIDTH)),
+    ]
+}
+
+fn cut_upload(n: Net, c: Clock, test: TestServer, target: String) -> u16 waits {
+    if target != "/form/content" {
+        return upload_status(n, c, test, target, CUT_BODY)
+    }
+    let mut form = begin_form(n, c, test, encode_form(cut_form(), true))
+    result.unwrap(std.http_client.finish_request(mut form, 4096))
+    let code = status(form)
+    std.http_client.close(take form)
+    code
+}
+
 // One session on `image` that uploads to `target`, with a stop armed before the
 // `k`th gated write or barrier after the Store opened, counting on into the
 // writer's closing checkpoint. Returns the image, the
@@ -1997,7 +2017,7 @@ fn cut_session(
             ArmStop(after: k, scope: WriteOrBarrier, fired: take fired),
         )
     }
-    let code = upload_status(net, c, test, target, CUT_BODY)
+    let code = cut_upload(net, c, test, target)
     let served = int.saturating_sub(latest.read(disk.counts).writes, armed)
     while let Ok(_) = channel.try_receive(test.aborted) {}
     let mut logical = 0u64
@@ -2047,8 +2067,17 @@ fn blob_http_upload_power_cut_recovers(
     let before = settle(seeder).logical
     let _ = finish_server(take seeder)
     base = unmount(take seeding)
-    let raw = content_path(CUT_CONTENT)
-    for (target, path) in [("/cut", "/cut"), ("/raw/content", raw)] {
+    let cases: List[
+        (String, List[(String, u64)]),
+    ] = [
+        ("/cut", [("/cut", CUT_BODY)]),
+        ("/raw/content", [(content_path(CUT_CONTENT), CUT_BODY)]),
+        (
+            "/form/content",
+            [(content_path(TAIL_CONTENT), 1029), (content_path(PAIR_CONTENT), 2 * WIDTH)],
+        ),
+    ]
+    for (target, files) in cases {
         let (
             _,
             code,
@@ -2081,7 +2110,12 @@ fn blob_http_upload_power_cut_recovers(
             if !expect_whole(net, c, test, "/seed", SEED_BODY) {
                 fail("a power cut lost an earlier blob")
             }
-            let present = expect_whole(net, c, test, path, CUT_BODY)
+            let present = expect_whole(net, c, test, files[0].0, files[0].1)
+            for (path, total) in files {
+                if expect_whole(net, c, test, path, total) != present {
+                    fail("a power cut kept a part of the form")
+                }
+            }
             if answered == 201 && !present {
                 fail("a power cut lost an acknowledged upload")
             }
@@ -2104,11 +2138,16 @@ fn blob_http_upload_power_cut_recovers(
             if !present && recovered.swept != 0 {
                 orphaned += 1
             }
-            if upload_status(net, c, test, target, CUT_BODY) != 201 {
+            if cut_upload(net, c, test, target) != 201 {
                 fail("an upload retried after a power cut fails")
             }
-            if settle(test).logical != after || !expect_whole(net, c, test, path, CUT_BODY) {
+            if settle(test).logical != after {
                 fail("a retried upload differs from an uncut one")
+            }
+            for (path, total) in files {
+                if !expect_whole(net, c, test, path, total) {
+                    fail("a retried upload is not readable")
+                }
             }
             let _ = finish_server(take test)
             let _ = unmount(take disk)
@@ -2195,6 +2234,30 @@ fn blob_raw_upload_and_erase_in_both_orders(
     Ok(())
 }
 
+// Stops the server at once while `open` still sends its body, so the handler is
+// cancelled. The writer lives on.
+fn stop_inside_body(
+    take test: TestServer,
+    take open: std.http_client.Connection,
+    empty: u64,
+) waits {
+    let TestServer(
+        server: take server,
+        reader: take reader,
+        writer: take writer,
+        stop: take stop,
+        control: take control,
+        ..,
+    ) = take test
+    result.unwrap(channel.send(stop, 0))
+    result.unwrap(task.join(take server))
+    assert(settle_store(control).logical == empty)
+    drop(take open)
+    drop(take control)
+    let _ = result.unwrap(task.join(take reader))
+    result.unwrap(task.join(take writer))
+}
+
 @test
 fn blob_raw_upload_failures_leave_nothing(
     c: Clock,
@@ -2223,21 +2286,7 @@ fn blob_raw_upload_failures_leave_nothing(
     let mut open = dial(net, c, test.address, "POST", "/raw/content", TEST_COOKIE, None, Chunked)
     send_blob(mut open, 2 * WIDTH)
     result.unwrap(channel.receive_until(test.appended, At(c, deadline(c))))
-    let TestServer(
-        server: take server,
-        reader: take reader,
-        writer: take writer,
-        stop: take stop,
-        control: take control,
-        ..,
-    ) = take test
-    result.unwrap(channel.send(stop, 0))
-    result.unwrap(task.join(take server))
-    assert(settle_store(control).logical == empty)
-    drop(take open)
-    drop(take control)
-    let _ = result.unwrap(task.join(take reader))
-    result.unwrap(task.join(take writer))
+    stop_inside_body(take test, take open, empty)
     Ok(())
 }
 
@@ -2441,6 +2490,11 @@ fn blob_form_upload_failures_leave_nothing(
     expect_aborted(c, test)
     assert(settle(test).logical == empty)
     assert(!expect_whole(net, c, test, content_path(TAIL_CONTENT), 1029))
-    let _ = finish_server(take test)
+    while let Ok(()) = channel.try_receive(test.appended) {}
+    let open = begin_form(net, c, test, encode_form([good(), good()], false))
+    for _ in 0u64 .. 4 {
+        result.unwrap(channel.receive_until(test.appended, At(c, deadline(c))))
+    }
+    stop_inside_body(take test, take open, empty)
     Ok(())
 }

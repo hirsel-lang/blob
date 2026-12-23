@@ -1,8 +1,10 @@
 // Uploads through a real server and a Directory Store in the working directory.
 //
-//   upload raw BYTES       one upload; prints the key and the size it was kept under
-//   upload full            on a small file system: uploads until the disk is full
-//   upload kill PROGRAM    60 server processes, each killed around one upload
+//   upload one KIND BYTES       one upload; prints its key and size
+//   upload full KIND            on a small file system: uploads until the disk is full
+//   upload kill KIND PROGRAM    60 server processes, each killed around one upload
+//
+// KIND is `raw` or `form`, a form with one file.
 //
 // `serve ROUND` is the server process of `kill`.
 
@@ -231,6 +233,49 @@ fn upload_route(
     }
 }
 
+const CAPS: blob.http.FormCaps = blob.http.FormCaps(
+    wire: std.http.MultipartLimits(total: LARGEST, headers: 256, part: LARGEST, parts: 1),
+    files: 1,
+    file_total: LARGEST,
+    fields: 0,
+    field_bytes: 0,
+    held: 1024,
+)
+
+fn form_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut body: std.http.Responder,
+    site: Site,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some(media) = std.http.field(req, b"content-type") else {
+        return std.http.empty_reply(415, true)
+    }
+    let write = scoped fn(
+        take operation: blob.http.Write[String],
+    ) -> Result[blob.http.Receipt, ()] waits {
+        let (
+            to,
+            from,
+        ): (
+            Sender[Result[blob.http.Receipt, ()]],
+            Receiver[Result[blob.http.Receipt, ()]],
+        ) = channel.new(1)
+        channel.send(site.asks, Save(take operation, take to)) ?=> |_| ()
+        (channel.receive(from) ?=> |_| ())
+    }
+    match blob.http.upload_form(mut body, media, site.blobs, CAPS, std.sha256.hex_of, write) {
+        Ok(form) => {
+            let kept = form.files[0].kept
+            Ok(Reply(
+                std.http.response(201u16, string.into_bytes("\(kept.key) \(kept.size)\n"), true)?,
+            ))
+        },
+        Error(Body(e)) => std.http.empty_reply(e.status, true),
+        Error(_) => std.http.empty_reply(503, true),
+    }
+}
+
 fn serve_web(take job: Web) waits {
     let Web(listener: take listener, clock, tasks, site: take site, stop: take stop) = take job
     let (log, _) = provide.stderr(bytes 0, None)
@@ -243,6 +288,13 @@ fn serve_web(take job: Web) waits {
         "POST",
         "/raw",
         blob.http.upload_route(upload_route, LARGEST),
+    ))
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "POST",
+        "/form",
+        blob.http.upload_route(form_route, LARGEST),
     ))
     let mut cfg = std.http.defaults()
     cfg.handler_bytes = 4 * CHUNK
@@ -357,10 +409,25 @@ fn begin(
     n: Net,
     c: Clock,
     address: Addr,
+    form: bool,
     seed: u64,
     total: u64,
     sent: u64,
 ) -> std.http_client.Connection waits {
+    let mut headers: List[std.http_client.Header] = list.new()
+    let mut opening: Bytes = list.new()
+    let mut closing: Bytes = list.new()
+    if form {
+        list.push(
+            mut headers,
+            std.http_client.Header(
+                name: "Content-Type",
+                value: Public(b"multipart/form-data; boundary=edge"),
+            ),
+        )
+        opening = b"--edge\r\nContent-Disposition: form-data; name=\"up\"; filename=\"a\"\r\n\r\n"
+        closing = b"\r\n--edge--\r\n"
+    }
     let mut client = result
         .unwrap(std.http_client.dial(
         n,
@@ -369,13 +436,18 @@ fn begin(
         c,
         std.http_client.Request(
             method: "POST",
-            target: "/raw",
-            headers: list.new(),
-            body: Fixed(total),
+            target: if form {
+                "/form"
+            } else {
+                "/raw"
+            },
+            headers: take headers,
+            body: Fixed(list.len(opening) + total + list.len(closing)),
         ),
         std.clock.deadline_after_ms(host.mono_ns(c), 300000),
     ))
     let data = pattern(seed)
+    let _ = std.http_client.write(mut client, opening)
     let mut at = 0u64
     while at < sent {
         let size = order.min(PATTERN, sent - at)
@@ -384,6 +456,9 @@ fn begin(
             break
         }
         at += size
+    }
+    if at == total {
+        let _ = std.http_client.write(mut client, closing)
     }
     take client
 }
@@ -408,6 +483,7 @@ fn answer(take open: std.http_client.Connection) -> Option[(u16, String)] waits 
 }
 
 fn once(
+    form: bool,
     dir: Dir,
     n: Net,
     c: Clock,
@@ -420,7 +496,7 @@ fn once(
     result.unwrap(host.mkdir(dir, "store"))
     let server = option.unwrap(start(dir, n, c, random, tasks))
     let began = host.mono_ns(c)
-    let Some((201, text)) = answer(begin(n, c, server.address, 0, total, total)) else {
+    let Some((201, text)) = answer(begin(n, c, server.address, form, 0, total, total)) else {
         fail("the upload was refused")
     }
     let took = host.mono_ns(c) - began
@@ -435,7 +511,15 @@ fn once(
 // Fills the disk with uploads. The refused one must leave nothing to see, and
 // after a restart with a little room the Store must hold every other one, give
 // back what the refused one staged, and take uploads again.
-fn full(dir: Dir, n: Net, c: Clock, random: Random, tasks: Tasks, output: Stdout) waits {
+fn full(
+    form: bool,
+    dir: Dir,
+    n: Net,
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    output: Stdout,
+) waits {
     result.unwrap(host.mkdir(dir, "store"))
     let mut spare = result.unwrap(host.open(dir, "ballast", CreateNew))
     let filler = pattern(0)
@@ -449,7 +533,7 @@ fn full(dir: Dir, n: Net, c: Clock, random: Random, tasks: Tasks, output: Stdout
     let mut kept = 0u64
     loop {
         assert(kept < PERIOD - 1)
-        match answer(begin(n, c, first.address, kept, FULL_BODY, FULL_BODY)) {
+        match answer(begin(n, c, first.address, form, kept, FULL_BODY, FULL_BODY)) {
             Some((201, _)) => {},
             Some((503, _)) => break,
             Some((code, _)) => fail("a full disk answered \(code)"),
@@ -480,7 +564,7 @@ fn full(dir: Dir, n: Net, c: Clock, random: Random, tasks: Tasks, output: Stdout
     let (swept, held) = settle(again)
     assert(remove(again, key_of(0, FULL_BODY)))
     assert(held - settle(again).1 >= FULL_BODY)
-    let Some((201, _)) = answer(begin(n, c, again.address, kept, FULL_BODY, FULL_BODY)) else {
+    let Some((201, _)) = answer(begin(n, c, again.address, form, kept, FULL_BODY, FULL_BODY)) else {
         fail("no upload after the restart")
     }
     assert(look(again, key_of(kept, FULL_BODY)) == Some(FULL_BODY))
@@ -575,7 +659,15 @@ fn start_child(run_: HostExec, c: Clock, program: String, round: u64) -> Child w
 
 // Rounds 0 to 15 of each 20 stop inside the body, 16 to 18 right after it, and
 // the last after the answer.
-fn kill(n: Net, c: Clock, run_: HostExec, dir: Dir, program: String, output: Stdout) waits {
+fn kill(
+    form: bool,
+    n: Net,
+    c: Clock,
+    run_: HostExec,
+    dir: Dir,
+    program: String,
+    output: Stdout,
+) waits {
     result.unwrap(host.mkdir(dir, "store"))
     let mut child = start_child(run_, c, program, 0)
     let empty = child.logical
@@ -587,12 +679,12 @@ fn kill(n: Net, c: Clock, run_: HostExec, dir: Dir, program: String, output: Std
         let mut answered = false
         if step < 19 {
             let sent = order.min((step + 1) * CHUNK, total)
-            let open = begin(n, c, address, round, total, sent)
+            let open = begin(n, c, address, form, round, total, sent)
             host.sleep_until(c, host.mono_ns(c) + round % 5 * 10 * MILLI)
             result.unwrap(exec.signal(mut child.process, SigKill))
             drop(take open)
         } else {
-            answered = match answer(begin(n, c, address, round, total, total)) {
+            answered = match answer(begin(n, c, address, form, round, total, total)) {
                 Some((201, _)) => true,
                 _ => fail("an undisturbed upload was refused"),
             }
@@ -645,10 +737,14 @@ pub fn main(
     output: Stdout,
     notes: Stderr,
 ) -> Result[(), Exit] waits {
+    let form = match args.get(args_, 1) {
+        Some("form") => true,
+        _ => false,
+    }
     match option.unwrap(args.get(args_, 0)) {
-        "raw" => once(dir, n, c, random, tasks, number(args_, 1), output, notes),
-        "full" => full(dir, n, c, random, tasks, output),
-        "kill" => kill(n, c, run_, dir, option.unwrap(args.get(args_, 1)), output),
+        "one" => once(form, dir, n, c, random, tasks, number(args_, 2), output, notes),
+        "full" => full(form, dir, n, c, random, tasks, output),
+        "kill" => kill(form, n, c, run_, dir, option.unwrap(args.get(args_, 2)), output),
         "serve" => serve(dir, n, c, random, tasks, number(args_, 1), output),
         _ => return Error(Exit(status: 64)),
     }
