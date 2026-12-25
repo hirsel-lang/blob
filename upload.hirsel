@@ -10,7 +10,7 @@ pub fn upload_route[S: send](
     body_max: u64,
 ) -> std.router.Route[S] {
     std.router.Route(
-        handler: handler,
+        handler: Waiting(handler),
         body_max: Some(body_max),
         upgrade_bytes: None,
         stream_bytes: None,

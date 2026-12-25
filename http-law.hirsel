@@ -616,7 +616,7 @@ fn serve_http(take job: ListenerJob) waits {
         "GET",
         "/{key}",
         std.router.Route(
-            handler: download_route,
+            handler: Waiting(download_route),
             body_max: None,
             upgrade_bytes: None,
             stream_bytes: Some(131072),
@@ -629,7 +629,7 @@ fn serve_http(take job: ListenerJob) waits {
         "DELETE",
         "/{key}",
         std.router.Route(
-            handler: delete_route,
+            handler: Waiting(delete_route),
             body_max: None,
             upgrade_bytes: None,
             stream_bytes: None,
@@ -1311,7 +1311,7 @@ fn serve_large_http(take job: ListenerJob) waits {
         "GET",
         "/{key}",
         std.router.Route(
-            handler: large_download_route,
+            handler: Waiting(large_download_route),
             body_max: None,
             upgrade_bytes: None,
             stream_bytes: Some(262144),
