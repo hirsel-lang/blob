@@ -112,7 +112,14 @@ fn commit[I: inert, R](
             }
             Ok(take value)
         },
-        _ => Error(()),
+        Ok(
+            store.Committed(..)
+                | store.Aborted(..)
+                | store.Failed(..)
+                | store.Refused(..)
+                | store.Stopped(..),
+        )
+            | Error(..) => Error(()),
     }
 }
 
@@ -168,7 +175,10 @@ fn write_store(take job: Writer) -> bool waits {
             Save(take operation, take to) => {
                 let last = match operation {
                     Keep(_) => true,
-                    _ => false,
+                    blob.http.Begin
+                        | blob.http.Append(..)
+                        | blob.http.Attach(..)
+                        | blob.http.Abort(..) => false,
                 }
                 let done = commit(mut db, last, (clone(blobs), take operation), save)
                 if let Error(()) = done {
@@ -229,7 +239,14 @@ fn upload_route(
             ))
         },
         Error(Body(e)) => std.http.empty_reply(e.status, true),
-        Error(_) => std.http.empty_reply(503, true),
+        Error(
+            blob.http.Malformed(..)
+                | blob.http.OverLimit(..)
+                | blob.http.Writer(..)
+                | blob.http.Cleanup(..)
+                | blob.http.Buffer(..)
+                | blob.http.WriterProtocol,
+        ) => std.http.empty_reply(503, true),
     }
 }
 
@@ -272,7 +289,14 @@ fn form_route(
             ))
         },
         Error(Body(e)) => std.http.empty_reply(e.status, true),
-        Error(_) => std.http.empty_reply(503, true),
+        Error(
+            blob.http.Malformed(..)
+                | blob.http.OverLimit(..)
+                | blob.http.Writer(..)
+                | blob.http.Cleanup(..)
+                | blob.http.Buffer(..)
+                | blob.http.WriterProtocol,
+        ) => std.http.empty_reply(503, true),
     }
 }
 
@@ -686,13 +710,13 @@ fn kill(
         } else {
             answered = match answer(begin(n, c, address, form, round, total, total)) {
                 Some((201, _)) => true,
-                _ => fail("an undisturbed upload was refused"),
+                None | Some(..) => fail("an undisturbed upload was refused"),
             }
             result.unwrap(exec.signal(mut child.process, SigKill))
         }
         match result.unwrap(exec.wait(mut child.process, Never)) {
             Signalled(9) => {},
-            _ => fail("server \(round) ended before it was killed"),
+            Exited(..) | Signalled(..) => fail("server \(round) ended before it was killed"),
         }
         child = start_child(run_, c, program, round + 1)
         if answered && !child.present {
@@ -739,7 +763,7 @@ pub fn main(
 ) -> Result[(), Exit] waits {
     let form = match args.get(args_, 1) {
         Some("form") => true,
-        _ => false,
+        None | Some(..) => false,
     }
     match option.unwrap(args.get(args_, 0)) {
         "one" => once(form, dir, n, c, random, tasks, number(args_, 2), output, notes),
