@@ -70,7 +70,7 @@ fn write_blob(mut tx: store.Tx, input: WriteInput) -> Result[http.Receipt, Write
                 }
             }
         },
-        _ => (),
+        http.Append(..) | http.Abort(..) => (),
     }
     Ok(http.apply(mut tx, input.blobs, clone(input.operation)) ?=> |_| StoreFailure)
 }
@@ -170,7 +170,14 @@ fn commit[I: inert, R, E](
             Ok(Ok(take value))
         },
         Ok(Aborted(store.Undone(value: take value, ..))) => Ok(Error(take value)),
-        _ => Error(()),
+        Ok(
+            store.Committed(..)
+                | store.Aborted(..)
+                | store.Failed(..)
+                | store.Refused(..)
+                | store.Stopped(..),
+        )
+            | Error(..) => Error(()),
     }
 }
 
@@ -228,7 +235,7 @@ fn run_writer(take job: Writer) waits {
             Save(take cookie, take operation, take to) => {
                 let abandoned = match operation {
                     Abort(id) => Some(id),
-                    _ => None,
+                    http.Begin | http.Append(..) | http.Attach(..) | http.Keep(..) => None,
                 }
                 let input = WriteInput(
                     blobs: clone(blobs),
@@ -264,7 +271,7 @@ fn run_writer(take job: Writer) waits {
                         },
                     ) {
                         Ok(Ok(gone)) => gone,
-                        _ => false,
+                        Ok(Ok(..) | Error(..)) | Error(..) => false,
                     }
                     let _ = channel.send(aborts, gone)
                 }
@@ -292,7 +299,7 @@ fn run_writer(take job: Writer) waits {
             Erase(take key, take to) => {
                 let erased = match commit(mut db, (clone(blobs), take key), erase_blob) {
                     Ok(Ok(found)) => Ok(found),
-                    _ => Error(()),
+                    Ok(Ok(..) | Error(..)) | Error(..) => Error(()),
                 }
                 let _ = channel.send(to, take erased)
             },
@@ -306,7 +313,7 @@ fn run_writer(take job: Writer) waits {
                                 swept = Ok(total + n)
                             }
                         },
-                        _ => {
+                        Ok(Ok(..) | Error(..)) | Error(..) => {
                             swept = Error(())
                             break
                         },
@@ -376,7 +383,15 @@ fn upload_route(
         Ok(_) => reply(201),
         Error(Body(e)) => reply(e.status),
         Error(Writer(Forbidden)) => reply(403),
-        Error(_) => reply(503),
+        Error(
+            http.Body(..)
+                | http.Malformed(..)
+                | http.OverLimit(..)
+                | http.Writer(Forbidden | StoreFailure)
+                | http.Cleanup(..)
+                | http.Buffer(..)
+                | http.WriterProtocol,
+        ) => reply(503),
     }
 }
 
@@ -408,7 +423,15 @@ fn raw_route(
         Ok(_) => reply(201),
         Error(Body(e)) => reply(e.status),
         Error(Writer(Forbidden)) => reply(403),
-        Error(_) => reply(503),
+        Error(
+            http.Body(..)
+                | http.Malformed(..)
+                | http.OverLimit(..)
+                | http.Writer(Forbidden | StoreFailure)
+                | http.Cleanup(..)
+                | http.Buffer(..)
+                | http.WriterProtocol,
+        ) => reply(503),
     }
 }
 
@@ -483,7 +506,15 @@ fn form_route(
             )
         },
         Error(Writer(Forbidden)) => return reply(403),
-        Error(_) => return reply(503),
+        Error(
+            http.Body(..)
+                | http.Malformed(..)
+                | http.OverLimit(..)
+                | http.Writer(Forbidden | StoreFailure)
+                | http.Cleanup(..)
+                | http.Buffer(..)
+                | http.WriterProtocol,
+        ) => return reply(503),
     }
     let mut out: Bytes = list.new()
     for (name, value) in form.fields {
@@ -560,7 +591,7 @@ fn delete_route(
     match channel.receive(from) {
         Ok(Ok(true)) => reply(204),
         Ok(Ok(false)) => reply(404),
-        _ => reply(503),
+        Ok(Ok(..) | Error(..)) | Error(..) => reply(503),
     }
 }
 
@@ -1225,7 +1256,14 @@ fn run_large_writer(
                 let written: Result[http.Receipt, WriteError] = match take result_write {
                     Ok(Committed(store.Done(value: take receipt, ..))) => Ok(take receipt),
                     Ok(Aborted(rejected)) => Error(rejected.value),
-                    _ => Error(StoreFailure),
+                    Ok(
+                        store.Committed(..)
+                            | store.Aborted(..)
+                            | store.Failed(..)
+                            | store.Refused(..)
+                            | store.Stopped(..),
+                    )
+                        | Error(..) => Error(StoreFailure),
                 }
                 let _ = channel.send(to, take written)
             },
@@ -1248,7 +1286,7 @@ fn run_large_writer(
                 }
                 let _ = channel.send(to, take opened)
             },
-            _ => (),
+            Erase(..) | Sweep(..) | Account(..) => (),
         }
     }
 }
@@ -2027,7 +2065,7 @@ fn cut_session(
     let _ = finish_server(take test)
     let stopped = match channel.try_receive(stop) {
         Ok(true) => true,
-        _ => false,
+        Ok(..) | Error(..) => false,
     }
     (unmount(take disk), code, stopped, served, logical)
 }
