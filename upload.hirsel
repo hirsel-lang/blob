@@ -6,7 +6,7 @@ pub fn upload_route[S: send](
         Region,
         mut std.http.Responder,
         S,
-    ) -> Result[std.http.Outcome, std.http.HandlerError] waits,
+    ) -> Result[std.http.Outcome, std.http.HandlerError],
     body_max: u64,
 ) -> std.router.Route[S] {
     std.router.Route(
@@ -93,8 +93,8 @@ fn fill_staged[K: codec + send, E](
     id: store.BlobUpload,
     mut digest: std.sha256.Sha256,
     digested: bool,
-    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
-) -> Result[u64, UploadError[E]] waits {
+    write: scoped fn(take Write[K]) -> Result[Receipt, E],
+) -> Result[u64, UploadError[E]] {
     let mut size: u64 = 0
     loop {
         let n = runner.http_fill_chunk(mut body, mut chunk) ?=> Body
@@ -115,8 +115,8 @@ fn fill_staged[K: codec + send, E](
 fn append_chunk[K: codec + send, E](
     chunk: Bytes,
     id: store.BlobUpload,
-    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
-) -> Result[(), UploadError[E]] waits {
+    write: scoped fn(take Write[K]) -> Result[Receipt, E],
+) -> Result[(), UploadError[E]] {
     let n = list.len(chunk)
     let data = (
         bound bytes ((n + 7) / 8 * 8) {
@@ -138,8 +138,8 @@ fn chunk_buffer[K](collection: store.Blobs[K]) -> Result[Bytes, Capacity] {
 }
 
 fn begin[K: codec + send, E](
-    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
-) -> Result[store.BlobUpload, UploadError[E]] waits {
+    write: scoped fn(take Write[K]) -> Result[Receipt, E],
+) -> Result[store.BlobUpload, UploadError[E]] {
     let Begun(id) = (write(Begin) ?=> Writer) else {
         return Error(WriterProtocol)
     }
@@ -148,8 +148,8 @@ fn begin[K: codec + send, E](
 
 fn abandon[K: codec + send, E](
     id: store.BlobUpload,
-    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
-) -> Result[(), UploadError[E]] waits {
+    write: scoped fn(take Write[K]) -> Result[Receipt, E],
+) -> Result[(), UploadError[E]] {
     let Aborted = (write(Abort(id)) ?=> Cleanup) else {
         return Error(WriterProtocol)
     }
@@ -161,8 +161,8 @@ fn upload_staged[K: codec + send, E](
     mut chunk: Bytes,
     id: store.BlobUpload,
     take key: K,
-    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
-) -> Result[store.BlobInfo, UploadError[E]] waits {
+    write: scoped fn(take Write[K]) -> Result[Receipt, E],
+) -> Result[store.BlobInfo, UploadError[E]] {
     let mut unused = std.sha256.start()
     let _ = fill_staged(mut body, mut chunk, id, mut unused, false, write)?
     let Attached(take info) = (write(Attach(id, take key)) ?=> Writer) else {
@@ -179,8 +179,8 @@ pub fn upload[K: codec + send, E](
     mut body: std.http.Responder,
     collection: store.Blobs[K],
     take key: K,
-    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
-) -> Result[store.BlobInfo, UploadError[E]] waits {
+    write: scoped fn(take Write[K]) -> Result[Receipt, E],
+) -> Result[store.BlobInfo, UploadError[E]] {
     let mut chunk = chunk_buffer(collection) ?=> Buffer
     let id = begin(write)?
     let outcome = upload_staged(mut body, mut chunk, id, take key, write)
@@ -201,8 +201,8 @@ fn raw_staged[K: codec + send, E](
     mut chunk: Bytes,
     id: store.BlobUpload,
     key: fn(Inline[u8, 32]) -> K,
-    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
-) -> Result[Kept[K], UploadError[E]] waits {
+    write: scoped fn(take Write[K]) -> Result[Receipt, E],
+) -> Result[Kept[K], UploadError[E]] {
     let mut digest = std.sha256.start()
     let size = fill_staged(mut body, mut chunk, id, mut digest, true, write)?
     let sum = std.sha256.finish(digest)
@@ -222,8 +222,8 @@ pub fn upload_raw[K: codec + send, E](
     mut body: std.http.Responder,
     collection: store.Blobs[K],
     key: fn(Inline[u8, 32]) -> K,
-    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
-) -> Result[Kept[K], UploadError[E]] waits {
+    write: scoped fn(take Write[K]) -> Result[Receipt, E],
+) -> Result[Kept[K], UploadError[E]] {
     let mut chunk = chunk_buffer(collection) ?=> Buffer
     let id = begin(write)?
     let outcome = raw_staged(mut body, mut chunk, id, key, write)
@@ -305,8 +305,8 @@ fn start_part[K: codec + send, E](
     mut draft: Draft,
     part: std.http.MultipartPart,
     caps: FormCaps,
-    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
-) -> Result[(), UploadError[E]] waits {
+    write: scoped fn(take Write[K]) -> Result[Receipt, E],
+) -> Result[(), UploadError[E]] {
     hold(mut draft, caps, FORM_ROW) ?=> OverLimit
     hold(mut draft, caps, list.len(part.name)) ?=> OverLimit
     let Some(filename) = view part.filename else {
@@ -355,8 +355,8 @@ fn part_data[K: codec + send, E](
     mut draft: Draft,
     data: Bytes,
     caps: FormCaps,
-    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
-) -> Result[(), UploadError[E]] waits {
+    write: scoped fn(take Write[K]) -> Result[Receipt, E],
+) -> Result[(), UploadError[E]] {
     let n = list.len(data)
     if !draft.in_file {
         let last = list.len(draft.fields) - 1
@@ -395,8 +395,8 @@ fn part_data[K: codec + send, E](
 
 fn end_part[K: codec + send, E](
     mut draft: Draft,
-    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
-) -> Result[(), UploadError[E]] waits {
+    write: scoped fn(take Write[K]) -> Result[Receipt, E],
+) -> Result[(), UploadError[E]] {
     if draft.in_file && list.len(draft.pending) != 0 {
         append_chunk(draft.pending, draft.files[list.len(draft.files) - 1].id, write)?
         list.clear(mut draft.pending)
@@ -418,10 +418,10 @@ fn form_staged[K: codec + send, E](
     take decoder: std.http.Multipart,
     caps: FormCaps,
     key: fn(Inline[u8, 32]) -> K,
-    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
-) -> Result[List[Kept[K]], UploadError[E]] waits {
+    write: scoped fn(take Write[K]) -> Result[Receipt, E],
+) -> Result[List[Kept[K]], UploadError[E]] {
     let mut form = take decoder
-    let sink = scoped fn(event: std.http.MultipartEvent) -> Result[(), UploadError[E]] waits {
+    let sink = scoped fn(event: std.http.MultipartEvent) -> Result[(), UploadError[E]] {
         match event {
             PartStart(part) => start_part(mut draft, part, caps, write),
             PartData(data) => part_data(mut draft, data, caps, write),
@@ -472,8 +472,8 @@ pub fn upload_form[K: codec + send, E](
     collection: store.Blobs[K],
     caps: FormCaps,
     key: fn(Inline[u8, 32]) -> K,
-    write: scoped fn(take Write[K]) -> Result[Receipt, E] waits,
-) -> Result[Form[K], UploadError[E]] waits {
+    write: scoped fn(take Write[K]) -> Result[Receipt, E],
+) -> Result[Form[K], UploadError[E]] {
     let decoder = std.http.multipart(content_type, caps.wire) ?=> Malformed
     let mut chunk = chunk_buffer(collection) ?=> Buffer
     let mut draft = Draft(

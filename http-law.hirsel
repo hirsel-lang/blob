@@ -75,7 +75,7 @@ fn write_blob(mut tx: store.Tx, input: WriteInput) -> Result[http.Receipt, Write
     Ok(http.apply(mut tx, input.blobs, clone(input.operation)) ?=> |_| StoreFailure)
 }
 
-fn probe_session(take job: (Clock, u64, Receiver[std.stream_watch.Probe])) waits {
+fn probe_session(take job: (Clock, u64, Receiver[std.stream_watch.Probe])) {
     let (clock, expires_at_ms, take probes) = take job
     while let Ok(std.stream_watch.Probe(reply: take answer, ..)) = channel.receive(probes) {
         let _ = channel.send(answer, host.wall_ms(clock) < expires_at_ms)
@@ -121,7 +121,7 @@ fn open_writer(
     random: Random,
     tasks: Tasks,
     take backing: Backing,
-) -> Result[(store.Db, store.Blobs[String], u64, bool), store.Error] waits {
+) -> Result[(store.Db, store.Blobs[String], u64, bool), store.Error] {
     match take backing {
         InMemory(limit) => {
             let mut db = store.memory(
@@ -162,8 +162,8 @@ fn sweep_blobs(mut tx: store.Tx, blobs: store.Blobs[String]) -> Result[u64, stor
 fn commit[I: inert, R, E](
     mut db: store.Db,
     input: I,
-    work: fn(mut store.Tx, I) -> Result[R, E],
-) -> Result[Result[R, E], ()] waits {
+    work: fn(mut store.Tx, I) -> Result[R, E] nowait,
+) -> Result[Result[R, E], ()] {
     match store.run(mut db, Some(STEPS), input, work) {
         Ok(Committed(store.Done(value: take value, ticket, ..))) => {
             store.durable(mut db, ticket) ?=> |_| ()
@@ -199,7 +199,7 @@ type Writer: send {
     appended: Sender[()],
 }
 
-fn run_writer(take job: Writer) waits {
+fn run_writer(take job: Writer) {
     let Writer(
         clock,
         random,
@@ -288,7 +288,7 @@ fn run_writer(take job: Writer) waits {
                             caller: take caller,
                             expires_at_ms: Some(expires_at_ms),
                         ),
-                        guard: Some(std.stream_watch.release_guard(guard, b"writer")),
+                        guard: Some(std.stream_watch.release_guard(guard, b"writer", None)),
                     )
                     Some(Opened(reader: take reader, snapshot: take snap, access: take access))
                 } else {
@@ -357,7 +357,7 @@ fn upload_route(
     _scratch: Region,
     mut body: std.http.Responder,
     state: ServerState,
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     let Some(key) = std.http.capture(req, "key") else {
         return reply(400)
     }
@@ -367,7 +367,7 @@ fn upload_route(
     let cookie = result.unwrap(string.from_utf8(std.http.copy_bytes(raw)))
     let dispatch = scoped fn(
         take operation: http.Write[String],
-    ) -> Result[http.Receipt, WriteError] waits {
+    ) -> Result[http.Receipt, WriteError] {
         let (
             to,
             from,
@@ -400,14 +400,14 @@ fn raw_route(
     _scratch: Region,
     mut body: std.http.Responder,
     state: ServerState,
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     let Some(raw) = std.http.field(req, b"authorization") else {
         return reply(401)
     }
     let cookie = result.unwrap(string.from_utf8(std.http.copy_bytes(raw)))
     let dispatch = scoped fn(
         take operation: http.Write[String],
-    ) -> Result[http.Receipt, WriteError] waits {
+    ) -> Result[http.Receipt, WriteError] {
         let (
             to,
             from,
@@ -462,7 +462,7 @@ fn form_route(
     _scratch: Region,
     mut body: std.http.Responder,
     state: ServerState,
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     let Some(raw) = std.http.field(req, b"authorization") else {
         return reply(401)
     }
@@ -472,7 +472,7 @@ fn form_route(
     let cookie = result.unwrap(string.from_utf8(std.http.copy_bytes(raw)))
     let dispatch = scoped fn(
         take operation: http.Write[String],
-    ) -> Result[http.Receipt, WriteError] waits {
+    ) -> Result[http.Receipt, WriteError] {
         let (
             to,
             from,
@@ -541,7 +541,7 @@ fn download_route(
     _scratch: Region,
     mut _body: std.http.Responder,
     state: ServerState,
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     let Some(key) = std.http.capture(req, "key") else {
         return reply(400)
     }
@@ -577,7 +577,7 @@ fn delete_route(
     _scratch: Region,
     mut _body: std.http.Responder,
     state: ServerState,
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     let Some(key) = std.http.capture(req, "key") else {
         return reply(400)
     }
@@ -603,7 +603,7 @@ type ListenerJob: send {
     stop: Receiver[u64],
 }
 
-fn serve_http(take job: ListenerJob) waits {
+fn serve_http(take job: ListenerJob) {
     let (budget_log, _) = provide.stderr(bytes 0, None)
     let ListenerJob(
         listener: take socket,
@@ -701,7 +701,7 @@ fn serve_http(take job: ListenerJob) waits {
     ))
 }
 
-fn serve_reads(take work: (Receiver[http.ReadJob[String]], Tasks)) -> u64 waits {
+fn serve_reads(take work: (Receiver[http.ReadJob[String]], Tasks)) -> u64 {
     let (take incoming, tasks) = take work
     result.unwrap(http.serve_reads(take incoming, tasks, 2, 512, 32768))
 }
@@ -723,7 +723,7 @@ fn start_server(
     tasks: Tasks,
     net: Net,
     take backing: Backing,
-) -> TestServer waits {
+) -> TestServer {
     let (commands, incoming): (Sender[Command], Receiver[Command]) = channel.new(8)
     let control = channel.sender(commands)
     let (
@@ -780,7 +780,7 @@ fn start_server(
 }
 
 /// Returns the bytes the read pool copied out of Store.
-fn finish_server(take test: TestServer) -> u64 waits {
+fn finish_server(take test: TestServer) -> u64 {
     let TestServer(
         server: take server,
         reader: take reader,
@@ -810,7 +810,7 @@ fn dial(
     cookie: String,
     extra: Option[(String, String)],
     take framing: std.http_client.RequestBody,
-) -> std.http_client.Connection waits {
+) -> std.http_client.Connection {
     let mut fields: List[std.http_client.Header] = list.with_capacity(2)
     list.push(
         mut fields,
@@ -866,7 +866,7 @@ fn request(
     method: String,
     target: String,
     extra: Option[(String, String)],
-) -> std.http_client.Connection waits {
+) -> std.http_client.Connection {
     let mut client = dial(n, c, test.address, method, target, TEST_COOKIE, extra, Fixed(0))
     result.unwrap(std.http_client.finish_request(mut client, BODY_MAX + 4096))
     take client
@@ -884,7 +884,7 @@ fn block(first: u64, len: u64) -> Bytes {
     take data
 }
 
-fn send_blob(mut client: std.http_client.Connection, total: u64) waits {
+fn send_blob(mut client: std.http_client.Connection, total: u64) {
     let mut at = 0u64
     while at < total {
         let n = order.min(193, total - at)
@@ -893,7 +893,7 @@ fn send_blob(mut client: std.http_client.Connection, total: u64) waits {
     }
 }
 
-fn expect_span(mut client: std.http_client.Connection, first: u64, end: u64) waits {
+fn expect_span(mut client: std.http_client.Connection, first: u64, end: u64) {
     let mut at = first
     let mut data: Bytes = list.with_capacity(379)
     loop {
@@ -920,7 +920,7 @@ fn expect_status(take client: std.http_client.Connection, want: u16) {
     std.http_client.close(take client)
 }
 
-fn expect_multipart(mut client: std.http_client.Connection) waits {
+fn expect_multipart(mut client: std.http_client.Connection) {
     let media = field(client, b"content-type")
     let prefix = b"multipart/byteranges; boundary="
     if status(client) != 206
@@ -955,7 +955,7 @@ fn expect_multipart(mut client: std.http_client.Connection) waits {
 }
 
 @test
-fn blob_http_round_trip(c: Clock, random: Random, tasks: Tasks, net: Net) -> Result[(), ()] waits {
+fn blob_http_round_trip(c: Clock, random: Random, tasks: Tasks, net: Net) -> Result[(), ()] {
     let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     let mut upload = dial(net, c, test.address, "POST", "/data", TEST_COOKIE, None, Chunked)
     send_blob(mut upload, WIDTH + 17)
@@ -1023,7 +1023,7 @@ fn blob_download_copies_each_store_chunk_once(
     random: Random,
     tasks: Tasks,
     net: Net,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     let mut upload = dial(net, c, test.address, "POST", "/whole", TEST_COOKIE, None, Chunked)
     send_blob(mut upload, BODY_MAX)
@@ -1047,7 +1047,7 @@ fn blob_http_aborts_and_checks_authority(
     random: Random,
     tasks: Tasks,
     net: Net,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     let mut denied = dial(net, c, test.address, "POST", "/denied", "invalid", None, Fixed(0))
     result.unwrap(std.http_client.finish_request(mut denied, 0))
@@ -1114,7 +1114,7 @@ fn known_tags() -> List[(u64, String)] {
     ]
 }
 
-fn expect_known(n: Net, c: Clock, test: TestServer, total: u64, tag: String) waits {
+fn expect_known(n: Net, c: Clock, test: TestServer, total: u64, tag: String) {
     let mut got = request(n, c, test, "GET", "/known", None)
     if status(got) != 200 || field(got, b"etag") != string.as_bytes(tag) {
         fail("\(total) bytes arrived with another ETag")
@@ -1133,7 +1133,7 @@ fn blob_http_etag_names_the_bytes_and_failed_replacement_keeps_them(
     random: Random,
     tasks: Tasks,
     net: Net,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     for (total, tag) in known_tags() {
         if upload_status(net, c, test, "/known", total) != 201 {
@@ -1157,7 +1157,7 @@ fn blob_http_etag_names_the_bytes_and_failed_replacement_keeps_them(
     Ok(())
 }
 
-fn serve_test_net(take job: (Clock, Served[NetOp], Tasks, Net)) waits {
+fn serve_test_net(take job: (Clock, Served[NetOp], Tasks, Net)) {
     let (c, take port, tasks, network) = take job
     let cfg = std.sim.net.Config(queue_bytes: 2048, fragment_bytes: 512, latency_ns: 0)
     let mut plan = std.sim.world.plan(3475)
@@ -1165,7 +1165,7 @@ fn serve_test_net(take job: (Clock, Served[NetOp], Tasks, Net)) waits {
 }
 
 @test
-fn blob_http_expiry_cuts_off_open_body(random: Random, tasks: Tasks) -> Result[(), ()] waits {
+fn blob_http_expiry_cuts_off_open_body(random: Random, tasks: Tasks) -> Result[(), ()] {
     let (c, take initial) = provide.clock(0, 1000)
     let mut manual = take initial
     let (net, take port) = provide.net(bytes 65536)
@@ -1227,9 +1227,7 @@ fn large_declarations(mut schema: store.Declare) -> Result[store.Blobs[String], 
     )
 }
 
-fn run_large_writer(
-    take job: (Clock, Random, Receiver[Command], Sender[store.Blobs[String]]),
-) waits {
+fn run_large_writer(take job: (Clock, Random, Receiver[Command], Sender[store.Blobs[String]])) {
     let (clock, random, take incoming, take ready) = take job
     let mut db = result
         .unwrap(store.memory(
@@ -1296,7 +1294,7 @@ fn large_download_route(
     _scratch: Region,
     mut _body: std.http.Responder,
     state: ServerState,
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     let Some(key) = std.http.capture(req, "key") else {
         return reply(400)
     }
@@ -1326,7 +1324,7 @@ fn large_download_route(
     )
 }
 
-fn serve_large_http(take job: ListenerJob) waits {
+fn serve_large_http(take job: ListenerJob) {
     let (budget_log, _) = provide.stderr(bytes 0, None)
     let ListenerJob(
         listener: take socket,
@@ -1390,12 +1388,12 @@ fn serve_large_http(take job: ListenerJob) waits {
     ))
 }
 
-fn serve_large_reads(take work: (Receiver[http.ReadJob[String]], Tasks, u64)) -> u64 waits {
+fn serve_large_reads(take work: (Receiver[http.ReadJob[String]], Tasks, u64)) -> u64 {
     let (take incoming, tasks, budget) = take work
     result.unwrap(http.serve_reads(take incoming, tasks, 2, LARGE_CHUNK, budget))
 }
 
-fn send_large_blob(mut client: std.http_client.Connection, total: u64) waits {
+fn send_large_blob(mut client: std.http_client.Connection, total: u64) {
     let mut at = 0u64
     while at < total {
         let n = order.min(16384, total - at)
@@ -1404,7 +1402,7 @@ fn send_large_blob(mut client: std.http_client.Connection, total: u64) waits {
     }
 }
 
-fn expect_large_span(mut client: std.http_client.Connection, first: u64, end: u64) waits {
+fn expect_large_span(mut client: std.http_client.Connection, first: u64, end: u64) {
     let mut at = first
     let mut data: Bytes = list.with_capacity(16384)
     loop {
@@ -1424,7 +1422,7 @@ fn expect_large_span(mut client: std.http_client.Connection, first: u64, end: u6
     }
 }
 
-fn expect_large_multipart(mut client: std.http_client.Connection) waits {
+fn expect_large_multipart(mut client: std.http_client.Connection) {
     let media = field(client, b"content-type")
     let prefix = b"multipart/byteranges; boundary="
     if status(client) != 206
@@ -1466,7 +1464,7 @@ fn blob_http_chunk_crossing_range_within_512k_worker_budget(
     random: Random,
     tasks: Tasks,
     net: Net,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (commands, incoming): (Sender[Command], Receiver[Command]) = channel.new(8)
     let (
         ready,
@@ -1577,7 +1575,7 @@ fn blob_http_chunk_crossing_range_at_exact_min_worker_bytes_floor(
     random: Random,
     tasks: Tasks,
     net: Net,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let floor = option.unwrap(http.min_worker_bytes(LARGE_CHUNK))
     let (commands, incoming): (Sender[Command], Receiver[Command]) = channel.new(8)
     let (
@@ -1653,7 +1651,7 @@ fn blob_http_chunk_crossing_range_at_exact_min_worker_bytes_floor(
 /// bug: `serve_reads` accepted budgets below one Store chunk + overhead and
 /// failed silently mid-206 when a worker hit `Capacity`.
 @test
-fn blob_serve_reads_rejects_below_floor_budget_upfront(tasks: Tasks) -> Result[(), ()] waits {
+fn blob_serve_reads_rejects_below_floor_budget_upfront(tasks: Tasks) -> Result[(), ()] {
     if http.min_worker_bytes(0) != None {
         fail("zero chunk size must have no worker floor")
     }
@@ -1704,7 +1702,7 @@ type Mount: send {
     counts: Latest[std.sim.fs.GateCounts],
 }
 
-fn serve_disk(take job: Mount) -> std.sim.fs.Fs waits {
+fn serve_disk(take job: Mount) -> std.sim.fs.Fs {
     let Mount(
         image: take saved,
         clock,
@@ -1742,7 +1740,7 @@ type Disk {
     counts: Latest[std.sim.fs.GateCounts],
 }
 
-fn mount(tasks: Tasks, c: Clock, take image: std.sim.fs.Fs) -> Disk waits {
+fn mount(tasks: Tasks, c: Clock, take image: std.sim.fs.Fs) -> Disk {
     let (ready, wait): (Sender[Dir], Receiver[Dir]) = channel.new(1)
     let (
         gates,
@@ -1766,21 +1764,21 @@ fn mount(tasks: Tasks, c: Clock, take image: std.sim.fs.Fs) -> Disk waits {
     Disk(root: take root, server: take server, gates: take gates, counts: take counts)
 }
 
-fn unmount(take disk: Disk) -> std.sim.fs.Fs waits {
+fn unmount(take disk: Disk) -> std.sim.fs.Fs {
     let Disk(root: take root, server: take server, gates: take gates, ..) = take disk
     drop(take root)
     drop(take gates)
     result.unwrap(task.join(take server))
 }
 
-fn blank_disk(tasks: Tasks, c: Clock) -> std.sim.fs.Fs waits {
+fn blank_disk(tasks: Tasks, c: Clock) -> std.sim.fs.Fs {
     let disk = mount(tasks, c, std.sim.fs.new())
     result.unwrap(host.mkdir(disk.root, "s"))
     result.unwrap(host.sync_dir(disk.root))
     unmount(take disk)
 }
 
-fn disk_server(c: Clock, random: Random, tasks: Tasks, net: Net, disk: Disk) -> TestServer waits {
+fn disk_server(c: Clock, random: Random, tasks: Tasks, net: Net, disk: Disk) -> TestServer {
     let dir = result.unwrap(host.open_dir(disk.root, "s"))
     start_server(c, random, tasks, net, OnDisk(take dir))
 }
@@ -1799,11 +1797,11 @@ type Settled {
 }
 
 // Sweeps every dead and staged upload, then reads Store's accounts.
-fn settle(test: TestServer) -> Settled waits {
+fn settle(test: TestServer) -> Settled {
     settle_store(test.control)
 }
 
-fn settle_store(control: Sender[Command]) -> Settled waits {
+fn settle_store(control: Sender[Command]) -> Settled {
     let (sent_sweep, sweep): (Sender[Result[u64, ()]], Receiver[Result[u64, ()]]) = channel.new(1)
     result.unwrap(channel.send(control, Sweep(take sent_sweep)))
     let Ok(swept) = result.unwrap(channel.receive(sweep)) else {
@@ -1815,7 +1813,7 @@ fn settle_store(control: Sender[Command]) -> Settled waits {
     Settled(swept, logical, tiered)
 }
 
-fn upload_status(n: Net, c: Clock, test: TestServer, target: String, total: u64) -> u16 waits {
+fn upload_status(n: Net, c: Clock, test: TestServer, target: String, total: u64) -> u16 {
     let mut upload = dial(n, c, test.address, "POST", target, TEST_COOKIE, None, Chunked)
     send_blob(mut upload, total)
     result.unwrap(std.http_client.finish_request(mut upload, 0))
@@ -1850,7 +1848,7 @@ fn replace_all(text: Bytes, needle: Bytes, with: Bytes) -> Bytes {
 
 // Appends a response's status, the head fields a client acts on and its body
 // to `log`, with a multipart boundary replaced by `B`. Returns the body.
-fn record(mut log: Bytes, take response: std.http_client.Connection) -> Bytes waits {
+fn record(mut log: Bytes, take response: std.http_client.Connection) -> Bytes {
     let mut client = take response
     push_number(mut log, int.widen(status(client)))
     let prefix = b"multipart/byteranges; boundary="
@@ -1889,7 +1887,7 @@ fn record(mut log: Bytes, take response: std.http_client.Connection) -> Bytes wa
     take body
 }
 
-fn expect_aborted(c: Clock, test: TestServer) waits {
+fn expect_aborted(c: Clock, test: TestServer) {
     if !result.unwrap(channel.receive_until(test.aborted, At(c, deadline(c)))) {
         fail("a refused upload remains staged")
     }
@@ -1898,7 +1896,7 @@ fn expect_aborted(c: Clock, test: TestServer) waits {
 // The write sequence of the twin: three uploads, a delete of one of them and
 // of an absent key, an upload Store refuses at its size limit and one the
 // writer refuses at attach. Returns the response statuses.
-fn twin_writes(n: Net, c: Clock, test: TestServer) -> List[u16] waits {
+fn twin_writes(n: Net, c: Clock, test: TestServer) -> List[u16] {
     let mut codes: List[u16] = list.with_capacity(8)
     list.push(mut codes, upload_status(n, c, test, "/data", BODY_MAX))
     list.push(mut codes, upload_status(n, c, test, "/small", WIDTH + 17))
@@ -1919,7 +1917,7 @@ fn twin_writes(n: Net, c: Clock, test: TestServer) -> List[u16] waits {
 // The read sequence of the twin: whole, ranged, multipart, unsatisfiable,
 // conditional and HEAD reads of /data, then the other keys. Every response
 // goes into `log`; the statuses are returned.
-fn twin_reads(n: Net, c: Clock, test: TestServer, mut log: Bytes) -> List[u16] waits {
+fn twin_reads(n: Net, c: Clock, test: TestServer, mut log: Bytes) -> List[u16] {
     let mut codes: List[u16] = list.with_capacity(16)
     let whole = request(n, c, test, "GET", "/data", None)
     list.push(mut codes, status(whole))
@@ -1968,7 +1966,7 @@ fn blob_http_tiered_cold_twin_matches_memory(
     random: Random,
     tasks: Tasks,
     net: Net,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let writes: List[u16] = [201, 201, 201, 204, 404, 503, 403]
     let reads: List[u16] = [200, 206, 206, 206, 416, 304, 412, 200, 200, 404, 404, 404, 404]
     let mut memory_log: Bytes = list.new()
@@ -2020,7 +2018,7 @@ fn cut_form() -> List[FormPart] {
     ]
 }
 
-fn cut_upload(n: Net, c: Clock, test: TestServer, target: String) -> u16 waits {
+fn cut_upload(n: Net, c: Clock, test: TestServer, target: String) -> u16 {
     if target != "/form/content" {
         return upload_status(n, c, test, target, CUT_BODY)
     }
@@ -2044,7 +2042,7 @@ fn cut_session(
     take image: std.sim.fs.Fs,
     target: String,
     arm: Option[u64],
-) -> (std.sim.fs.Fs, u16, bool, u64, u64) waits {
+) -> (std.sim.fs.Fs, u16, bool, u64, u64) {
     let disk = mount(tasks, c, take image)
     let test = disk_server(c, random, tasks, net, disk)
     let (fired, stop): (Sender[bool], Receiver[bool]) = channel.new(1)
@@ -2070,7 +2068,7 @@ fn cut_session(
     (unmount(take disk), code, stopped, served, logical)
 }
 
-fn expect_whole(n: Net, c: Clock, test: TestServer, key: String, total: u64) -> bool waits {
+fn expect_whole(n: Net, c: Clock, test: TestServer, key: String, total: u64) -> bool {
     let mut got = request(n, c, test, "GET", key, None)
     let found = match status(got) {
         200 => {
@@ -2095,7 +2093,7 @@ fn blob_http_upload_power_cut_recovers(
     random: Random,
     tasks: Tasks,
     net: Net,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut base = blank_disk(tasks, c)
     let seeding = mount(tasks, c, take base)
     let seeder = disk_server(c, random, tasks, net, seeding)
@@ -2209,7 +2207,7 @@ fn blob_raw_upload_keeps_content_once_under_its_digest(
     random: Random,
     tasks: Tasks,
     net: Net,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     let rows = [(EMPTY_CONTENT, 0u64), (TAIL_CONTENT, 1029u64), (TRIPLE_CONTENT, 3 * WIDTH)]
     for (digest, total) in rows {
@@ -2235,7 +2233,7 @@ fn blob_raw_upload_and_erase_in_both_orders(
     random: Random,
     tasks: Tasks,
     net: Net,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     let path = content_path(PAIR_CONTENT)
     // The first upload also creates the collection's own row.
@@ -2274,11 +2272,7 @@ fn blob_raw_upload_and_erase_in_both_orders(
 
 // Stops the server at once while `open` still sends its body, so the handler is
 // cancelled. The writer lives on.
-fn stop_inside_body(
-    take test: TestServer,
-    take open: std.http_client.Connection,
-    empty: u64,
-) waits {
+fn stop_inside_body(take test: TestServer, take open: std.http_client.Connection, empty: u64) {
     let TestServer(
         server: take server,
         reader: take reader,
@@ -2302,7 +2296,7 @@ fn blob_raw_upload_failures_leave_nothing(
     random: Random,
     tasks: Tasks,
     net: Net,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     // The first upload also creates the collection's own row.
     assert(upload_status(net, c, test, "/first", 1) == 201)
@@ -2335,7 +2329,7 @@ fn blob_raw_upload_into_a_full_store_leaves_nothing(
     random: Random,
     tasks: Tasks,
     net: Net,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let test = start_server(c, random, tasks, net, InMemory(4194304))
     let mut stored = 0u64
     let mut before = 0u64
@@ -2402,7 +2396,7 @@ fn encode_form(parts: List[FormPart], closed: bool) -> Bytes {
     take out
 }
 
-fn begin_form(n: Net, c: Clock, test: TestServer, form: Bytes) -> std.http_client.Connection waits {
+fn begin_form(n: Net, c: Clock, test: TestServer, form: Bytes) -> std.http_client.Connection {
     let mut client = dial(
         n,
         c,
@@ -2428,7 +2422,7 @@ fn blob_form_upload_returns_fields_and_keeps_files(
     random: Random,
     tasks: Tasks,
     net: Net,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     let want = "a=one two\nnote=\nup:../../etc/passwd:image/png:\(TAIL_CONTENT):1029\nup:b.txt:-:\(TAIL_CONTENT):1029\nnone:-:-:\(EMPTY_CONTENT):0\n"
     let mut logical = 0u64
@@ -2458,7 +2452,7 @@ fn form_refused(
     closed: bool,
     want: u16,
     staged: u64,
-) waits {
+) {
     let mut client = begin_form(n, c, test, encode_form(parts, closed))
     result.unwrap(std.http_client.finish_request(mut client, 0))
     let code = status(client)
@@ -2486,7 +2480,7 @@ fn blob_form_upload_failures_leave_nothing(
     random: Random,
     tasks: Tasks,
     net: Net,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     // The first upload also creates the collection's own row.
     assert(upload_status(net, c, test, "/first", 1) == 201)

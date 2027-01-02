@@ -36,7 +36,7 @@ pub fn min_worker_bytes(chunk_bytes: u32) -> Option[u64] noalloc {
 fn read_chunk[K: send](
     job: ReadJob[K],
     chunk_index: u64,
-) -> Result[Option[(Shared[Bytes], u64)], ()] waits {
+) -> Result[Option[(Shared[Bytes], u64)], ()] {
     let Some(
         take read,
     ) = (
@@ -57,7 +57,7 @@ fn acquire_chunk[K: send](
     job: ReadJob[K],
     chunk_index: u64,
     need: u64,
-) -> Result[Option[(Shared[Bytes], u64)], ()] waits {
+) -> Result[Option[(Shared[Bytes], u64)], ()] {
     if need > runtime.root_limit() {
         return Error(())
     }
@@ -80,7 +80,7 @@ fn read_span[K: send](
     mut copied: u64,
     offset: u64,
     length: u64,
-) -> Result[std.stream.Slice, ()] waits {
+) -> Result[std.stream.Slice, ()] {
     let Some(span) = store.blob_span(job.info, offset, length) else {
         return Error(())
     }
@@ -120,7 +120,7 @@ fn read_span[K: send](
     Ok(take lent)
 }
 
-fn read_blob[K: send](job: ReadJob[K]) -> u64 waits {
+fn read_blob[K: send](job: ReadJob[K]) -> u64 {
     let mut held: Option[(u64, Shared[Bytes])] = None
     let mut copied = 0u64
     while let Ok(std.stream.Read(offset, length, reply: take reply)) = channel.receive(job.pulls) {
@@ -138,7 +138,7 @@ type Worker[K: send]: send {
     from: Receiver[ReadJob[K]],
 }
 
-fn read_worker[K: send](take worker: Worker[K]) -> u64 waits {
+fn read_worker[K: send](take worker: Worker[K]) -> u64 {
     let mut copied = 0u64
     loop {
         if let Error(_) = channel.send(worker.idle, worker.index) {
@@ -167,7 +167,7 @@ pub fn serve_reads[K: send](
     workers: u64,
     chunk_bytes: u32,
     bytes_per_worker: u64,
-) -> Result[u64, ReadPoolError] waits {
+) -> Result[u64, ReadPoolError] {
     let Some(minimum) = min_worker_bytes(chunk_bytes) else {
         return Error(InvalidChunkBytes)
     }
@@ -246,7 +246,7 @@ pub fn serve[K: send](
     random: Random,
     take access: Access,
     jobs: Sender[ReadJob[K]],
-) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+) -> Result[std.http.Outcome, std.http.HandlerError] {
     let (expiry, take guard): (Option[u64], Option[std.stream_watch.Guard]) = match take access {
         Denied => return refusal(403, None, None),
         Public => (None, None),
@@ -263,6 +263,7 @@ pub fn serve[K: send](
     let src = std.http_range.Source(
         size: info.size,
         etag: tag(info),
+        last_modified: None,
         filename: take filename,
         pull: take pull,
     )
