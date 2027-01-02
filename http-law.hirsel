@@ -706,6 +706,29 @@ fn serve_reads(take work: (Receiver[http.ReadJob[String]], Tasks)) -> u64 {
     result.unwrap(http.serve_reads(take incoming, tasks, 2, 512, 32768))
 }
 
+type SimNet {
+    net: Net,
+    task: Task[()]
+}
+
+fn serve_fast_net(take job: (Clock, Served[NetOp], Tasks, Net)) {
+    let (c, take port, tasks, network) = take job
+    let cfg = std.sim.net.Config(queue_bytes: 524288, fragment_bytes: 16384, latency_ns: 0)
+    let mut plan = std.sim.world.plan(3475)
+    let _ = std.sim.net.serve(tasks, network, std.sim.net.new(cfg), mut plan, c, take port)
+}
+
+fn start_sim_net(c: Clock, tasks: Tasks) -> SimNet {
+    let (net, take port) = provide.net(bytes 4194304)
+    let net_task = task.spawn(tasks, bytes 8388608, (c, take port, tasks, net), serve_fast_net)
+    SimNet(net, task: take net_task)
+}
+
+fn stop_sim_net(take sim: SimNet) {
+    let SimNet(task: take net_task, ..) = take sim
+    let _ = std.task.cancel_join(take net_task)
+}
+
 type TestServer {
     address: Addr,
     server: Task[()],
@@ -955,7 +978,9 @@ fn expect_multipart(mut client: std.http_client.Connection) {
 }
 
 @test
-fn blob_http_round_trip(c: Clock, random: Random, tasks: Tasks, net: Net) -> Result[(), ()] {
+fn blob_http_round_trip(c: Clock, random: Random, tasks: Tasks) -> Result[(), ()] {
+    let sim = start_sim_net(c, tasks)
+    let net = sim.net
     let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     let mut upload = dial(net, c, test.address, "POST", "/data", TEST_COOKIE, None, Chunked)
     send_blob(mut upload, WIDTH + 17)
@@ -1011,6 +1036,7 @@ fn blob_http_round_trip(c: Clock, random: Random, tasks: Tasks, net: Net) -> Res
     expect_span(mut head, 0, 0)
     std.http_client.close(take head)
     let _ = finish_server(take test)
+    stop_sim_net(take sim)
     Ok(())
 }
 
@@ -1022,8 +1048,9 @@ fn blob_download_copies_each_store_chunk_once(
     c: Clock,
     random: Random,
     tasks: Tasks,
-    net: Net,
 ) -> Result[(), ()] {
+    let sim = start_sim_net(c, tasks)
+    let net = sim.net
     let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     let mut upload = dial(net, c, test.address, "POST", "/whole", TEST_COOKIE, None, Chunked)
     send_blob(mut upload, BODY_MAX)
@@ -1035,19 +1062,18 @@ fn blob_download_copies_each_store_chunk_once(
     }
     expect_span(mut whole, 0, BODY_MAX)
     std.http_client.close(take whole)
-    if finish_server(take test) != BODY_MAX {
+    let copied = finish_server(take test)
+    stop_sim_net(take sim)
+    if copied != BODY_MAX {
         fail("a download copied bytes beyond one Store read per chunk")
     }
     Ok(())
 }
 
 @test
-fn blob_http_aborts_and_checks_authority(
-    c: Clock,
-    random: Random,
-    tasks: Tasks,
-    net: Net,
-) -> Result[(), ()] {
+fn blob_http_aborts_and_checks_authority(c: Clock, random: Random, tasks: Tasks) -> Result[(), ()] {
+    let sim = start_sim_net(c, tasks)
+    let net = sim.net
     let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     let mut denied = dial(net, c, test.address, "POST", "/denied", "invalid", None, Fixed(0))
     result.unwrap(std.http_client.finish_request(mut denied, 0))
@@ -1098,6 +1124,7 @@ fn blob_http_aborts_and_checks_authority(
     expect_status(request(net, c, test, "GET", "/over", None), 404)
     expect_status(request(net, c, test, "GET", "/incomplete", None), 404)
     let _ = finish_server(take test)
+    stop_sim_net(take sim)
     Ok(())
 }
 
@@ -1132,8 +1159,9 @@ fn blob_http_etag_names_the_bytes_and_failed_replacement_keeps_them(
     c: Clock,
     random: Random,
     tasks: Tasks,
-    net: Net,
 ) -> Result[(), ()] {
+    let sim = start_sim_net(c, tasks)
+    let net = sim.net
     let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     for (total, tag) in known_tags() {
         if upload_status(net, c, test, "/known", total) != 201 {
@@ -1154,6 +1182,7 @@ fn blob_http_etag_names_the_bytes_and_failed_replacement_keeps_them(
         expect_known(net, c, test, total, tag)
     }
     let _ = finish_server(take test)
+    stop_sim_net(take sim)
     Ok(())
 }
 
@@ -1463,8 +1492,9 @@ fn blob_http_chunk_crossing_range_within_512k_worker_budget(
     c: Clock,
     random: Random,
     tasks: Tasks,
-    net: Net,
 ) -> Result[(), ()] {
+    let sim = start_sim_net(c, tasks)
+    let net = sim.net
     let (commands, incoming): (Sender[Command], Receiver[Command]) = channel.new(8)
     let (
         ready,
@@ -1559,6 +1589,7 @@ fn blob_http_chunk_crossing_range_within_512k_worker_budget(
     result.unwrap(task.join(take server))
     let copied = result.unwrap(task.join(take reader))
     result.unwrap(task.join(take writer))
+    stop_sim_net(take sim)
     // Request 1 touches chunks 0+1; requests 2 and 3 touch chunks 0+1+2 once each.
     let expected_copied = 2 * LARGE_CHUNK_U64 + LARGE_BODY_MAX + LARGE_BODY_MAX
     if copied != expected_copied {
@@ -1574,8 +1605,9 @@ fn blob_http_chunk_crossing_range_at_exact_min_worker_bytes_floor(
     c: Clock,
     random: Random,
     tasks: Tasks,
-    net: Net,
 ) -> Result[(), ()] {
+    let sim = start_sim_net(c, tasks)
+    let net = sim.net
     let floor = option.unwrap(http.min_worker_bytes(LARGE_CHUNK))
     let (commands, incoming): (Sender[Command], Receiver[Command]) = channel.new(8)
     let (
@@ -1642,6 +1674,7 @@ fn blob_http_chunk_crossing_range_at_exact_min_worker_bytes_floor(
     result.unwrap(task.join(take server))
     let copied = result.unwrap(task.join(take reader))
     result.unwrap(task.join(take writer))
+    stop_sim_net(take sim)
     if copied != 2 * LARGE_BODY_MAX {
         fail("exact-floor downloads copied extra Store chunks")
     }
@@ -1965,8 +1998,9 @@ fn blob_http_tiered_cold_twin_matches_memory(
     c: Clock,
     random: Random,
     tasks: Tasks,
-    net: Net,
 ) -> Result[(), ()] {
+    let sim = start_sim_net(c, tasks)
+    let net = sim.net
     let writes: List[u16] = [201, 201, 201, 204, 404, 503, 403]
     let reads: List[u16] = [200, 206, 206, 206, 416, 304, 412, 200, 200, 404, 404, 404, 404]
     let mut memory_log: Bytes = list.new()
@@ -1990,6 +2024,7 @@ fn blob_http_tiered_cold_twin_matches_memory(
     let cold_settled = settle(reopened)
     let _ = finish_server(take reopened)
     let _ = unmount(take cold)
+    stop_sim_net(take sim)
     if memory_settled.tiered != 0 || cold_settled.tiered == 0 {
         fail("the twin's collections are not Memory and Tiered")
     }
@@ -2088,12 +2123,9 @@ fn expect_whole(n: Net, c: Clock, test: TestServer, key: String, total: u64) -> 
 /// Oracles: the uploaded bytes, the logical bytes of the Store before the
 /// upload and after an uncut one, and a 201 meaning durable.
 @test
-fn blob_http_upload_power_cut_recovers(
-    c: Clock,
-    random: Random,
-    tasks: Tasks,
-    net: Net,
-) -> Result[(), ()] {
+fn blob_http_upload_power_cut_recovers(c: Clock, random: Random, tasks: Tasks) -> Result[(), ()] {
+    let sim = start_sim_net(c, tasks)
+    let net = sim.net
     let mut base = blank_disk(tasks, c)
     let seeding = mount(tasks, c, take base)
     let seeder = disk_server(c, random, tasks, net, seeding)
@@ -2192,6 +2224,7 @@ fn blob_http_upload_power_cut_recovers(
             fail("no cut rolled the upload back, kept it, or left staged chunks to reclaim")
         }
     }
+    stop_sim_net(take sim)
     Ok(())
 }
 
@@ -2206,8 +2239,9 @@ fn blob_raw_upload_keeps_content_once_under_its_digest(
     c: Clock,
     random: Random,
     tasks: Tasks,
-    net: Net,
 ) -> Result[(), ()] {
+    let sim = start_sim_net(c, tasks)
+    let net = sim.net
     let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     let rows = [(EMPTY_CONTENT, 0u64), (TAIL_CONTENT, 1029u64), (TRIPLE_CONTENT, 3 * WIDTH)]
     for (digest, total) in rows {
@@ -2221,6 +2255,7 @@ fn blob_raw_upload_keeps_content_once_under_its_digest(
         assert(expect_whole(net, c, test, content_path(digest), total))
     }
     let _ = finish_server(take test)
+    stop_sim_net(take sim)
     Ok(())
 }
 
@@ -2232,8 +2267,9 @@ fn blob_raw_upload_and_erase_in_both_orders(
     c: Clock,
     random: Random,
     tasks: Tasks,
-    net: Net,
 ) -> Result[(), ()] {
+    let sim = start_sim_net(c, tasks)
+    let net = sim.net
     let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     let path = content_path(PAIR_CONTENT)
     // The first upload also creates the collection's own row.
@@ -2267,6 +2303,7 @@ fn blob_raw_upload_and_erase_in_both_orders(
         assert(settle(test).logical == empty)
     }
     let _ = finish_server(take test)
+    stop_sim_net(take sim)
     Ok(())
 }
 
@@ -2295,8 +2332,9 @@ fn blob_raw_upload_failures_leave_nothing(
     c: Clock,
     random: Random,
     tasks: Tasks,
-    net: Net,
 ) -> Result[(), ()] {
+    let sim = start_sim_net(c, tasks)
+    let net = sim.net
     let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     // The first upload also creates the collection's own row.
     assert(upload_status(net, c, test, "/first", 1) == 201)
@@ -2319,6 +2357,7 @@ fn blob_raw_upload_failures_leave_nothing(
     send_blob(mut open, 2 * WIDTH)
     result.unwrap(channel.receive_until(test.appended, At(c, deadline(c))))
     stop_inside_body(take test, take open, empty)
+    stop_sim_net(take sim)
     Ok(())
 }
 
@@ -2328,8 +2367,9 @@ fn blob_raw_upload_into_a_full_store_leaves_nothing(
     c: Clock,
     random: Random,
     tasks: Tasks,
-    net: Net,
 ) -> Result[(), ()] {
+    let sim = start_sim_net(c, tasks)
+    let net = sim.net
     let test = start_server(c, random, tasks, net, InMemory(4194304))
     let mut stored = 0u64
     let mut before = 0u64
@@ -2352,6 +2392,7 @@ fn blob_raw_upload_into_a_full_store_leaves_nothing(
     assert(settle(test).logical == before)
     assert(expect_whole(net, c, test, "/fill-0", BODY_MAX))
     let _ = finish_server(take test)
+    stop_sim_net(take sim)
     Ok(())
 }
 
@@ -2421,8 +2462,9 @@ fn blob_form_upload_returns_fields_and_keeps_files(
     c: Clock,
     random: Random,
     tasks: Tasks,
-    net: Net,
 ) -> Result[(), ()] {
+    let sim = start_sim_net(c, tasks)
+    let net = sim.net
     let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     let want = "a=one two\nnote=\nup:../../etc/passwd:image/png:\(TAIL_CONTENT):1029\nup:b.txt:-:\(TAIL_CONTENT):1029\nnone:-:-:\(EMPTY_CONTENT):0\n"
     let mut logical = 0u64
@@ -2441,6 +2483,7 @@ fn blob_form_upload_returns_fields_and_keeps_files(
         logical = now
     }
     let _ = finish_server(take test)
+    stop_sim_net(take sim)
     Ok(())
 }
 
@@ -2479,8 +2522,9 @@ fn blob_form_upload_failures_leave_nothing(
     c: Clock,
     random: Random,
     tasks: Tasks,
-    net: Net,
 ) -> Result[(), ()] {
+    let sim = start_sim_net(c, tasks)
+    let net = sim.net
     let test = start_server(c, random, tasks, net, InMemory(ROOMY))
     // The first upload also creates the collection's own row.
     assert(upload_status(net, c, test, "/first", 1) == 201)
@@ -2528,5 +2572,6 @@ fn blob_form_upload_failures_leave_nothing(
         result.unwrap(channel.receive_until(test.appended, At(c, deadline(c))))
     }
     stop_inside_body(take test, take open, empty)
+    stop_sim_net(take sim)
     Ok(())
 }

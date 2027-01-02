@@ -66,6 +66,7 @@ fn acquire_chunk[K: send](
         if let Ok(()) = (bound bytes need {}) {
             return read_chunk(job, chunk_index)
         }
+        task.yield()
     }
 }
 

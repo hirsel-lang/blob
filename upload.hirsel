@@ -118,8 +118,11 @@ fn append_chunk[K: codec + send, E](
     write: scoped fn(take Write[K]) -> Result[Receipt, E],
 ) -> Result[(), UploadError[E]] {
     let n = list.len(chunk)
+    let Some(need) = charge.round(n) else {
+        return Error(Buffer(Capacity(requested: n, available: 0)))
+    }
     let data = (
-        bound bytes ((n + 7) / 8 * 8) {
+        bound bytes need {
             std.http.copy_bytes(chunk)
         }
     )
@@ -132,7 +135,10 @@ fn append_chunk[K: codec + send, E](
 
 fn chunk_buffer[K](collection: store.Blobs[K]) -> Result[Bytes, Capacity] {
     let width: u64 = int.widen(store.blob_limits(collection).chunk)
-    bound bytes ((width + 7) / 8 * 8) {
+    let Some(need) = charge.round(width) else {
+        return Error(Capacity(requested: width, available: 0))
+    }
+    bound bytes need {
         list.with_capacity(width)
     }
 }
@@ -206,13 +212,14 @@ fn raw_staged[K: codec + send, E](
     let mut digest = std.sha256.start()
     let size = fill_staged(mut body, mut chunk, id, mut digest, true, write)?
     let sum = std.sha256.finish(digest)
-    let KeptAll(infos) = (write(Keep([(id, key(sum))])) ?=> Writer) else {
+    let kept_key = key(sum)
+    let KeptAll(infos) = (write(Keep([(id, clone(kept_key))])) ?=> Writer) else {
         return Error(WriterProtocol)
     }
     if list.len(infos) != 1 {
         return Error(WriterProtocol)
     }
-    Ok(Kept(key: key(sum), size))
+    Ok(Kept(key: take kept_key, size))
 }
 
 /// Stages the whole body, then keeps it under `key` of the SHA-256 of its
@@ -442,8 +449,9 @@ fn form_staged[K: codec + send, E](
     let mut kept: List[Kept[K]] = list.with_capacity(list.len(draft.files))
     for file in draft.files {
         let sum = std.sha256.finish(file.digest)
-        list.push(mut uploads, (file.id, key(sum)))
-        list.push(mut kept, Kept(key: key(sum), size: file.size))
+        let kept_key = key(sum)
+        list.push(mut uploads, (file.id, clone(kept_key)))
+        list.push(mut kept, Kept(key: take kept_key, size: file.size))
     }
     let KeptAll(infos) = (write(Keep(take uploads)) ?=> Writer) else {
         return Error(WriterProtocol)
